@@ -1,0 +1,28 @@
+# 大型资产、数据集、训练权重与日志（严禁提交至 GitHub）
+descriptions/
+data/
+outputs/
+logs/
+_thirdparty_ref/
+
+# 模型与多媒体产物
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.zarr
+*.mp4
+*.avi
+*.gif
+
+# Python 与编译缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+MUJOCO_LOG.TXT

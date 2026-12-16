@@ -1,0 +1,103 @@
+"""Clean IsaacLab v2.3.0 + beyondAMP Training Entrypoint for CHE Multi-Posture Navigation.
+
+Note: Keep this file pure (zero `trainreg` hooks or personal credentials hardcoded).
+On the group Linux GPU server, launch externally inside `tmux` via:
+    trainreg run -- python scripts/train_amp.py --task CHE-G1-Nav-Perceptive-v0 --num_envs 4096 --headless
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import sys
+
+CHE_ROOT = Path(__file__).resolve().parents[1]
+for _pkg in ("beyondAMP", "rsl_rl_amp", "che_lab"):
+    _p = str(CHE_ROOT / "source" / _pkg)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from isaaclab.app import AppLauncher  # noqa: E402
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Train CHE Humanoid Multi-Posture AMP / Perceptive Navigation Policy.")
+    parser.add_argument("--task", type=str, default="CHE-G1-AMP-Vel-v0", help="Registered CHE Gym task ID.")
+    parser.add_argument("--num_envs", type=int, default=4096, help="Number of parallel IsaacLab environments.")
+    parser.add_argument("--max_iterations", type=int, default=None, help="Override max PPO+AMP training iterations.")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument("--log_root", type=str, default=str(CHE_ROOT / "outputs" / "logs"), help="Output directory.")
+    parser.add_argument("--resume_ckpt", type=str, default=None, help="Optional checkpoint `.pt` path to resume from.")
+    parser.add_argument("--rldevice", type=str, default="cuda:0", help="PyTorch RL device.")
+    AppLauncher.add_app_launcher_args(parser)
+    return parser
+
+
+def main() -> None:
+    parser = build_arg_parser()
+    args_cli = parser.parse_args()
+
+    app_launcher = AppLauncher(args_cli)
+    simulation_app = app_launcher.app
+
+    import gymnasium as gym
+    import torch
+    from isaaclab.utils.io import dump_yaml
+
+    from beyondAMP.isaaclab.rsl_rl.amp_wrapper import AMPEnvWrapper
+    from beyondAMP.isaaclab.rsl_rl.exporter import export_policy_as_jit, export_policy_as_onnx
+    import che_lab.tasks as che_tasks
+    from rsl_rl_amp.runners.amp_on_policy_runner import AMPOnPolicyRunner
+
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+    if args_cli.task not in che_tasks.TASK_REGISTRY_MAP:
+        raise KeyError(f"Unknown task '{args_cli.task}'. Available: {list(che_tasks.TASK_REGISTRY_MAP)}")
+
+    env_cfg_cls, runner_factory = che_tasks.TASK_REGISTRY_MAP[args_cli.task]
+    env_cfg = env_cfg_cls()
+    env_cfg.scene.num_envs = args_cli.num_envs
+    env_cfg.sim.device = args_cli.device
+    env_cfg.seed = args_cli.seed
+
+    agent_cfg = runner_factory()
+    if args_cli.max_iterations is not None:
+        agent_cfg.max_iterations = args_cli.max_iterations
+    agent_cfg.seed = args_cli.seed
+    agent_cfg.device = args_cli.rldevice
+
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    log_dir = os.path.join(args_cli.log_root, agent_cfg.experiment_name, timestamp)
+    os.makedirs(log_dir, exist_ok=True)
+
+    env = gym.make(args_cli.task, cfg=env_cfg)
+    wrapped_env = AMPEnvWrapper(env, clip_actions=6.0, motion_dataset=agent_cfg.amp_data)
+
+    runner = AMPOnPolicyRunner(wrapped_env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+    if args_cli.resume_ckpt:
+        print(f"[CHE Train] Resuming from checkpoint: {args_cli.resume_ckpt}")
+        runner.load(args_cli.resume_ckpt)
+
+    dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
+    dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+
+    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+
+    # Auto-export deployment-ready JIT & ONNX policies on completion
+    export_dir = os.path.join(log_dir, "exported")
+    normalizer = getattr(runner, "obs_normalizer", None)
+    export_policy_as_jit(runner.alg.actor_critic, normalizer, path=export_dir, filename="policy_jit.pt")
+    try:
+        export_policy_as_onnx(runner.alg.actor_critic, normalizer=normalizer, path=export_dir, filename="policy.onnx")
+    except Exception as exc:
+        print(f"[WARN] Optional ONNX export skipped during shutdown ({exc}); use scripts/export_onnx.py offline.")
+
+    env.close()
+    simulation_app.close()
+
+
+if __name__ == "__main__":
+    main()
