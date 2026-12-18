@@ -94,12 +94,12 @@ class CHENavigationDirectEnv(DirectRLEnv):
     cfg: CHENavigationEnvCfg
 
     def __init__(self, cfg: CHENavigationEnvCfg, render_mode: str | None = None, **kwargs):
-        self.spec = get_embodiment_spec(cfg.robot_name, cfg.dof_mode)
+        self.robot_spec = get_embodiment_spec(cfg.robot_name, cfg.dof_mode)
         super().__init__(cfg, render_mode, **kwargs)
 
         # Map canonical 29-DoF & active DoF indices into IsaacLab Articulation's BFS joint ordering
         can_ids, _ = self.robot.find_joints(list(CANONICAL_29DOF_JOINTS), preserve_order=True)
-        act_ids, _ = self.robot.find_joints(list(self.spec.active_joint_names), preserve_order=True)
+        act_ids, _ = self.robot.find_joints(list(self.robot_spec.active_joint_names), preserve_order=True)
         self.canonical_joint_ids = torch.tensor(can_ids, dtype=torch.long, device=self.device)
         self.active_joint_ids = torch.tensor(act_ids, dtype=torch.long, device=self.device)
 
@@ -109,25 +109,25 @@ class CHENavigationDirectEnv(DirectRLEnv):
 
         self.default_all_jpos = self.robot.data.default_joint_pos.clone()
         self.active_action_scale = torch.tensor(
-            self.spec.active_action_scale, dtype=torch.float32, device=self.device
+            self.robot_spec.active_action_scale, dtype=torch.float32, device=self.device
         ).unsqueeze(0)
 
         # Body indices for 3D obstacle SDF clearance & AMP observations
-        torso_ids, _ = self.robot.find_bodies([self.spec.anchor_body_name], preserve_order=True)
+        torso_ids, _ = self.robot.find_bodies([self.robot_spec.anchor_body_name], preserve_order=True)
         self.torso_body_id = int(torso_ids[0])
-        foot_ids, _ = self.robot.find_bodies(list(self.spec.foot_body_names), preserve_order=True)
+        foot_ids, _ = self.robot.find_bodies(list(self.robot_spec.foot_body_names), preserve_order=True)
         self.foot_body_ids = torch.tensor(foot_ids, dtype=torch.long, device=self.device)
-        key_ids, _ = self.robot.find_bodies(list(self.spec.key_body_names), preserve_order=True)
+        key_ids, _ = self.robot.find_bodies(list(self.robot_spec.key_body_names), preserve_order=True)
         self.key_body_ids = torch.tensor(key_ids, dtype=torch.long, device=self.device)
 
         # Buffers
-        D = self.spec.num_actions
+        D = self.robot_spec.num_actions
         self.actions = torch.zeros((self.num_envs, D), dtype=torch.float32, device=self.device)
         self.prev_actions = torch.zeros((self.num_envs, D), dtype=torch.float32, device=self.device)
 
         # Commands: (vx, vy, wz, target_pelvis_z, posture_id)
         self.commands_5d = torch.zeros((self.num_envs, 5), dtype=torch.float32, device=self.device)
-        self.commands_5d[:, 3] = self.spec.nominal_pelvis_z
+        self.commands_5d[:, 3] = self.robot_spec.nominal_pelvis_z
         self.goal_xy_w = torch.zeros((self.num_envs, 2), dtype=torch.float32, device=self.device)
         self.prev_goal_dist = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
 
@@ -149,12 +149,12 @@ class CHENavigationDirectEnv(DirectRLEnv):
     def _load_tracker_reference_bank(self) -> None:
         import numpy as np
 
-        folder = "g1" if self.spec.robot_name == "g1" else "x2_ultra"
+        folder = "g1" if self.robot_spec.robot_name == "g1" else "x2_ultra"
         files = sorted(glob.glob(str(CHE_ROOT / "data" / "motions" / folder / "*.npz")))
         q_list, z_list, vb_list = [], [], []
         for f in files:
             d = np.load(f, allow_pickle=False)
-            jp = d["joint_pos"][:, self.spec.active_indices_in_29]
+            jp = d["joint_pos"][:, self.robot_spec.active_indices_in_29]
             rz = d["root_pos_w"][:, 2]
             rq = torch.tensor(d["root_quat_w"], dtype=torch.float32)
             rv_w = torch.tensor(np.gradient(d["root_pos_w"], 0.02, axis=0), dtype=torch.float32)
@@ -199,7 +199,7 @@ class CHENavigationDirectEnv(DirectRLEnv):
 
         torso_pos = self.robot.data.body_pos_w[:, self.torso_body_id, :]
         torso_quat = self.robot.data.body_quat_w[:, self.torso_body_id, :]
-        head_off_z = 0.41 if self.spec.robot_name == "g1" else 0.40
+        head_off_z = 0.41 if self.robot_spec.robot_name == "g1" else 0.40
         # Rotate local head offset `(0.01, 0, head_off_z)` into world frame
         qw, qx, qy, qz = torso_quat[:, 0], torso_quat[:, 1], torso_quat[:, 2], torso_quat[:, 3]
         hx = torso_pos[:, 0] + head_off_z * 2.0 * (qx * qz + qw * qy)
@@ -262,8 +262,8 @@ class CHENavigationDirectEnv(DirectRLEnv):
                 self.obs_centers_w,
                 self.obs_halves,
                 self.obs_valid,
-                sensor_height_above_pelvis=float(self.spec.sensor_offset_torso[2]),
-                sensor_forward_offset=float(self.spec.sensor_offset_torso[0]),
+                sensor_height_above_pelvis=float(self.robot_spec.sensor_offset_torso[2]),
+                sensor_forward_offset=float(self.robot_spec.sensor_offset_torso[0]),
             )
             if self.cfg.ray_noise_std > 0.0:
                 rays_norm = (rays_norm + torch.randn_like(rays_norm) * self.cfg.ray_noise_std).clamp(0.0, 1.0)
@@ -281,10 +281,10 @@ class CHENavigationDirectEnv(DirectRLEnv):
             else:
                 ref_q = self.default_all_jpos[:, self.active_joint_ids]
                 ref_delta = torch.zeros((self.num_envs, 4), dtype=torch.float32, device=self.device)
-                ref_delta[:, 2] = self.spec.nominal_pelvis_z
+                ref_delta[:, 2] = self.robot_spec.nominal_pelvis_z
 
         policy_obs = build_obs_torch(
-            self.spec,
+            self.robot_spec,
             self.cfg.obs_mode,
             ang_v,
             proj_g,
@@ -371,7 +371,7 @@ class CHENavigationDirectEnv(DirectRLEnv):
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         pelvis_z = self.robot.data.root_pos_w[:, 2]
-        min_z = 0.34 if self.spec.robot_name == "g1" else 0.28
+        min_z = 0.34 if self.robot_spec.robot_name == "g1" else 0.28
         # Allow deeper forward torso tilt (cos > 0.35 -> up to ~69 deg) so crouch-ducking is never falsely terminated!
         tilted = self.robot.data.projected_gravity_b[:, 2] > -0.35
         fallen = (pelvis_z < min_z) | tilted
@@ -406,7 +406,7 @@ class CHENavigationDirectEnv(DirectRLEnv):
             self.commands_5d[env_ids, 0] = torch.empty(n, device=self.device).uniform_(-0.3, 0.85)
             self.commands_5d[env_ids, 1] = torch.empty(n, device=self.device).uniform_(-0.35, 0.35)
             self.commands_5d[env_ids, 2] = torch.empty(n, device=self.device).uniform_(-0.8, 0.8)
-            self.commands_5d[env_ids, 3] = self.spec.nominal_pelvis_z
+            self.commands_5d[env_ids, 3] = self.robot_spec.nominal_pelvis_z
             self.commands_5d[env_ids, 4] = float(POSTURE_UPRIGHT)
 
         elif self.cfg.obs_mode == "posture_5d":
@@ -432,8 +432,8 @@ class CHENavigationDirectEnv(DirectRLEnv):
             wz = torch.empty(n, device=self.device).uniform_(-0.6, 0.6)
             tz = torch.where(
                 pids == POSTURE_CROUCH,
-                torch.empty(n, device=self.device).uniform_(self.spec.crouch_pelvis_z, self.spec.nominal_pelvis_z - 0.12),
-                torch.full((n,), self.spec.nominal_pelvis_z, device=self.device),
+                torch.empty(n, device=self.device).uniform_(self.robot_spec.crouch_pelvis_z, self.robot_spec.nominal_pelvis_z - 0.12),
+                torch.full((n,), self.robot_spec.nominal_pelvis_z, device=self.device),
             )
             self.commands_5d[env_ids, 0] = vx
             self.commands_5d[env_ids, 1] = vy
@@ -462,7 +462,7 @@ class CHENavigationDirectEnv(DirectRLEnv):
 
         # Box 0: Suspended low overhang lintel at x ~ 1.5m (active in course_type == 1 or 3)
         has_beam = (course_type == 1) | (course_type == 3)
-        clearance = torch.empty(n, device=self.device).uniform_(self.spec.crouch_head_z + 0.05, self.spec.standing_head_z - 0.12)
+        clearance = torch.empty(n, device=self.device).uniform_(self.robot_spec.crouch_head_z + 0.05, self.robot_spec.standing_head_z - 0.12)
         beam_hh = 0.22
         self.obs_centers_w[env_ids, 0, 0] = origins[:, 0] + 1.45
         self.obs_centers_w[env_ids, 0, 1] = origins[:, 1]
@@ -473,7 +473,7 @@ class CHENavigationDirectEnv(DirectRLEnv):
         # Box 1 & 2: Narrow doorway walls at x ~ 1.6m (or 2.6m in mixed course_type == 3)
         has_gap = (course_type == 2) | (course_type == 3)
         gap_x = torch.where(course_type == 3, torch.full((n,), 2.65, device=self.device), torch.full((n,), 1.60, device=self.device))
-        gap_w = torch.empty(n, device=self.device).uniform_(self.spec.sideways_width + 0.12, self.spec.standing_width - 0.04)
+        gap_w = torch.empty(n, device=self.device).uniform_(self.robot_spec.sideways_width + 0.12, self.robot_spec.standing_width - 0.04)
         wall_hy = 0.70
         y_off = 0.5 * gap_w + wall_hy
         for b_idx, sign in ((1, 1.0), (2, -1.0)):

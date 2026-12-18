@@ -92,7 +92,7 @@ def main() -> None:
 
     env = gym.make(args_cli.task, cfg=env_cfg)
     unwrapped = env.unwrapped
-    spec = unwrapped.spec
+    spec = unwrapped.robot_spec
     num_envs = int(unwrapped.num_envs)
 
     fk = DifferentiableMjTreeKinematics(spec.robot_name, dof_mode=spec.dof_mode, device=rl_device)

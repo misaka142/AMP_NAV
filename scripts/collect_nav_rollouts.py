@@ -54,7 +54,7 @@ def main() -> None:
     policy = runner.get_inference_policy(device=args.device)
 
     u_env = env.unwrapped
-    spec = u_env.spec
+    spec = u_env.robot_spec
     q0 = spec.default_active_pos
     obs = wrapped.get_observations()
 
