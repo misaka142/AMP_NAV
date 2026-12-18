@@ -41,6 +41,7 @@ from che_lab.core.embodiment import (  # noqa: E402
 )
 from che_lab.core.generator_model import SceneConditionedMotionGenerator  # noqa: E402
 from che_lab.core.hierarchical_planner import HierarchicalNavigationPlanner  # noqa: E402
+from che_lab.core.kinematic_gait import FootPinnedKinematicGait  # noqa: E402
 from che_lab.core.mjcf_builder import (  # noqa: E402
     build_arena_mjcf,
     get_mujoco_joint_bindings,
@@ -163,7 +164,7 @@ def run_mujoco_sim2sim_episode(
     arch: str = "hierarchical_posture",
     policy_ckpt: Path | None = None,
     generator_ckpt: Path | None = None,
-    max_steps_50hz: int = 750,
+    max_steps_50hz: int = 1200,
     sim_dt: float = 0.002,
     use_viewer: bool = False,
 ) -> Sim2SimEvalReport:
@@ -211,13 +212,20 @@ def run_mujoco_sim2sim_episode(
         if generator_ckpt is not None and generator_ckpt.is_file():
             generator.load(str(generator_ckpt))
 
-    # Preload motion clips for `kinematic_closed_loop` geometric verification
-    kin_bank: dict[int, dict[str, np.ndarray]] = {}
+    # Zero-skate stance-foot-pinned IK gait engine for `kinematic_closed_loop`
+    kin_gait: FootPinnedKinematicGait | None = None
     if arch == "kinematic_closed_loop":
-        folder = "g1" if spec.robot_name == "g1" else "x2_ultra"
-        kin_bank[POSTURE_UPRIGHT] = dict(np.load(CHE_ROOT / "data" / "motions" / folder / "upright_walk_00.npz"))
-        kin_bank[POSTURE_CROUCH] = dict(np.load(CHE_ROOT / "data" / "motions" / folder / "crouch_walk_deep.npz"))
-        kin_bank[POSTURE_SIDESTEP] = dict(np.load(CHE_ROOT / "data" / "motions" / folder / "sidestep_left.npz"))
+        kin_gait = FootPinnedKinematicGait(
+            model,
+            data,
+            spec,
+            qpos_adrs,
+            qvel_adrs,
+            init_xy=scen.start_xy,
+            init_yaw=0.0,
+            init_posture=POSTURE_UPRIGHT,
+            crouch_depth=1.0,
+        )
 
     last_action = np.zeros(spec.num_actions, dtype=np.float32)
     cmd = planner.compute_command(
@@ -241,9 +249,18 @@ def run_mujoco_sim2sim_episode(
     fallen = False
     reached = False
 
-    viewer_ctx = mujoco.viewer.launch_passive(model, data) if use_viewer else None
+    viewer_ctx = None
+    if use_viewer:
+        from mujoco import viewer as mj_viewer
+
+        viewer_ctx = mj_viewer.launch_passive(model, data)
+        viewer_ctx.cam.distance = 3.2
+        viewer_ctx.cam.elevation = -18.0
+        viewer_ctx.cam.azimuth = 125.0
     try:
         for step in range(max_steps_50hz):
+            if viewer_ctx is not None and not viewer_ctx.is_running():
+                break
             pelvis_pos = data.qpos[0:3].copy()
             pelvis_quat = data.qpos[3:7].copy()
             rays_norm, rays_raw = raycast_mujoco(
@@ -264,30 +281,9 @@ def run_mujoco_sim2sim_episode(
             posture_counts[POSTURE_NAMES[cmd.posture_id]] += 1
 
             if arch == "kinematic_closed_loop":
-                # Closed-loop integration of 10Hz 3D perception planner + multi-posture motion clips in MuJoCo!
-                clip = kin_bank[cmd.posture_id]
-                f_idx = step % clip["joint_pos"].shape[0]
-                yaw = quat_wxyz_to_yaw_np(pelvis_quat) + cmd.wz * 0.02
-                cy, sy = math.cos(yaw), math.sin(yaw)
-                data.qpos[0] += (cy * cmd.vx - sy * cmd.vy) * 0.02
-                data.qpos[1] += (sy * cmd.vx + cy * cmd.vy) * 0.02
-                data.qpos[2] = float(clip["root_pos_w"][f_idx, 2])
-                # Combine yaw heading with posture forward pitch tilt from clip
-                q_yaw = np.array([math.cos(0.5 * yaw), 0.0, 0.0, math.sin(0.5 * yaw)], dtype=np.float32)
-                c_quat = clip["root_quat_w"][f_idx]
-                # Extract pure pitch component from clip quaternion
-                pitch = 2.0 * math.asin(float(np.clip(c_quat[2], -1.0, 1.0))) if cmd.posture_id == POSTURE_CROUCH else 0.0
-                q_pitch = np.array([math.cos(0.5 * pitch), 0.0, math.sin(0.5 * pitch), 0.0], dtype=np.float32)
-                w1, x1, y1, z1 = q_yaw
-                w2, x2, y2, z2 = q_pitch
-                data.qpos[3:7] = [
-                    w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-                    w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-                    w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-                    w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-                ]
-                data.qpos[qpos_adrs] = clip["joint_pos"][f_idx]
-                mujoco.mj_forward(model, data)
+                # Zero-skate, zero-penetration stance-foot-pinned bipedal IK closed-loop navigation!
+                assert kin_gait is not None
+                kin_gait.step(cmd.vx, cmd.vy, cmd.wz, cmd.posture_id, dt=0.02)
             else:
                 # Full 500Hz torque-driven dynamic closed-loop simulation
                 ang_vel_b = quat_rotate_inverse_np(pelvis_quat.astype(np.float32), data.qvel[3:6].astype(np.float32))
@@ -360,6 +356,9 @@ def run_mujoco_sim2sim_episode(
                 break
 
             if viewer_ctx is not None:
+                viewer_ctx.cam.lookat[0] = float(data.qpos[0])
+                viewer_ctx.cam.lookat[1] = float(data.qpos[1])
+                viewer_ctx.cam.lookat[2] = max(0.50, float(data.qpos[2]))
                 viewer_ctx.sync()
                 time.sleep(0.02)
     finally:
@@ -401,7 +400,7 @@ def main() -> None:
     )
     parser.add_argument("--policy_ckpt", type=Path, default=None)
     parser.add_argument("--generator_ckpt", type=Path, default=None)
-    parser.add_argument("--max_steps", type=int, default=800)
+    parser.add_argument("--max_steps", type=int, default=1200)
     parser.add_argument("--viewer", action="store_true", help="Launch interactive 3D MuJoCo viewer window.")
     args = parser.parse_args()
 

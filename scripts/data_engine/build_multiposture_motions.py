@@ -33,6 +33,7 @@ from che_lab.core.embodiment import (  # noqa: E402
     get_embodiment_spec,
     retarget_g1_to_x2_canonical,
 )
+from che_lab.core.kinematic_gait import FootPinnedKinematicGait, compute_foot_sole_min_z  # noqa: E402
 from che_lab.core.mjcf_builder import build_arena_mjcf, get_mujoco_joint_bindings  # noqa: E402
 
 
@@ -271,6 +272,66 @@ def synthesize_sidestep_narrow(
     return pos, quat, q
 
 
+def generate_ik_gait_clip(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    spec: EmbodimentSpec,
+    posture_id: int,
+    num_steps: int = 300,
+    vx: float = 0.0,
+    vy: float = 0.0,
+    wz: float = 0.0,
+    crouch_depth: float = 1.0,
+    transition_envelope: bool = False,
+    wz_sin_amp: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Generate a zero-skate, zero-penetration 50Hz clip directly on `model` via `FootPinnedKinematicGait`."""
+    qpos_adrs, qvel_adrs, _ = get_mujoco_joint_bindings(model, spec.canonical_joint_names)
+    init_posture = POSTURE_UPRIGHT if transition_envelope else posture_id
+    gait = FootPinnedKinematicGait(
+        model,
+        data,
+        spec,
+        qpos_adrs,
+        qvel_adrs,
+        init_xy=(0.0, 0.0),
+        init_yaw=0.0,
+        init_posture=init_posture,
+        crouch_depth=crouch_depth,
+    )
+    # Warm up 25 steps so walking cycle starts in steady-state gait rhythm
+    for _ in range(25):
+        gait.step(vx, vy, wz, init_posture, dt=0.02, crouch_override=(0.0 if transition_envelope else None))
+    # Re-center horizontal start at origin while preserving exact foot offsets
+    offset_xy = gait.pelvis_xy.copy()
+    gait.pelvis_xy -= offset_xy
+    gait.foot_pos[:, :2] -= offset_xy[None, :]
+    gait.swing_start_xy -= offset_xy
+    gait.swing_tgt_xy -= offset_xy
+
+    root_pos = np.zeros((num_steps, 3), dtype=np.float32)
+    root_quat = np.zeros((num_steps, 4), dtype=np.float32)
+    joint_pos = np.zeros((num_steps, 29), dtype=np.float32)
+
+    for t in range(num_steps):
+        c_ov: float | None = None
+        if transition_envelope:
+            u = float(t) / float(max(1, num_steps - 1))
+            if u < 0.25:
+                c_ov = crouch_depth * 0.5 * (1.0 - math.cos(math.pi * u / 0.25))
+            elif u > 0.75:
+                c_ov = crouch_depth * 0.5 * (1.0 - math.cos(math.pi * (1.0 - u) / 0.25))
+            else:
+                c_ov = crouch_depth
+        wz_t = wz + (wz_sin_amp * math.sin(2.0 * math.pi * float(t) / float(max(1, num_steps))) if wz_sin_amp != 0.0 else 0.0)
+        gait.step(vx, vy, wz_t, posture_id, dt=0.02, crouch_override=c_ov)
+        root_pos[t] = data.qpos[0:3].astype(np.float32)
+        root_quat[t] = data.qpos[3:7].astype(np.float32)
+        joint_pos[t] = data.qpos[qpos_adrs].astype(np.float32)
+
+    return root_pos, root_quat, joint_pos
+
+
 def bake_fk_and_ground_feet_mujoco(
     model: mujoco.MjModel,
     data: mujoco.MjData,
@@ -281,7 +342,7 @@ def bake_fk_and_ground_feet_mujoco(
     posture_id: int,
     fps: int = 50,
 ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
-    """Ground the lowest foot contact to `z = 0.0` at every frame and bake full `beyondAMP` rigid-body kinematics."""
+    """Ground the exact lowest sole corner (heel/mid/toe) to `z = 0.0` at every frame and bake full kinematics."""
     dt = 1.0 / float(fps)
     T = joint_pos_29.shape[0]
     qpos_adrs, _, _ = get_mujoco_joint_bindings(model, spec.canonical_joint_names)
@@ -292,8 +353,6 @@ def bake_fk_and_ground_feet_mujoco(
     torso_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, spec.anchor_body_name)
     assert l_foot_bid >= 0 and r_foot_bid >= 0 and torso_bid >= 0
 
-    # Foot sole offset below `ankle_roll_link` origin (verified from URDF/MJCF collision geometry)
-    sole_offset_z = 0.035 if spec.robot_name == "g1" else 0.073
     head_top_above_torso = 0.495 if spec.robot_name == "g1" else 0.485
 
     # Skip worldbody (body 0) so body list contains all articulated robot links
@@ -320,9 +379,8 @@ def bake_fk_and_ground_feet_mujoco(
                 data.qpos[model.jnt_qposadr[jid]] = 0.0
         mujoco.mj_forward(model, data)
 
-        # Anchor lowest foot sole cleanly to z = 0.0
-        min_ankle_z = min(float(data.xpos[l_foot_bid, 2]), float(data.xpos[r_foot_bid, 2]))
-        sole_z = min_ankle_z - sole_offset_z
+        # Anchor the exact lowest visual/collision sole point (toe/mid/heel across both feet) cleanly to z = 0.0
+        sole_z, _, _ = compute_foot_sole_min_z(data, spec.robot_name, l_foot_bid, r_foot_bid)
         grounded_root_pos[t, 2] -= sole_z
         data.qpos[2] = grounded_root_pos[t, 2]
         mujoco.mj_forward(model, data)
@@ -384,39 +442,21 @@ def build_all_motions(lafan_dir: Path | None, out_root: Path, kimodo_dir: Path |
 
     raw_g1_clips: list[tuple[str, int, np.ndarray, np.ndarray, np.ndarray]] = []
 
-    # 1. Load real LAFAN1 retargeted G1 walking & turning sequences
+    # 1. Load clean straight LAFAN1 human mocap walk (`upright_walk_00`), while generating smooth zero-skate
+    #    embodiment-native turning clips (`upright_walk_01` curved left turn, `upright_walk_02` S-curve turn)
+    #    so neither G1 nor X2 suffers from LAFAN1 450-deg spin retargeting skate or leg crossing!
     csv_candidates = []
     if lafan_dir is not None and lafan_dir.is_dir():
-        csv_candidates = sorted(lafan_dir.glob("walk*.csv"))[:3]
+        csv_candidates = sorted(lafan_dir.glob("walk*.csv"))[:1]
 
     if csv_candidates:
-        for idx, csv_p in enumerate(csv_candidates):
-            r_pos, r_quat, j29 = load_lafan_g1_csv(csv_p, start_frame=60 + idx * 30, num_frames=210, fps_in=30.0)
-            raw_g1_clips.append((f"upright_walk_{idx:02d}", POSTURE_UPRIGHT, r_pos, r_quat, j29))
+        r_pos, r_quat, j29 = load_lafan_g1_csv(csv_candidates[0], start_frame=60, num_frames=210, fps_in=30.0)
+        raw_g1_clips.append(("upright_walk_00", POSTURE_UPRIGHT, r_pos, r_quat, j29))
     else:
-        r_pos, r_quat, j29 = synthesize_periodic_upright_walk(g1_spec, num_steps=250, vx=0.65)
+        r_pos, r_quat, j29 = synthesize_periodic_upright_walk(g1_spec, num_steps=250, vx=0.60)
         raw_g1_clips.append(("upright_walk_00", POSTURE_UPRIGHT, r_pos, r_quat, j29))
 
-    # Base clip for kinematic posture morphing (crouch & smooth transitions)
-    base_pos, base_quat, base_q29 = raw_g1_clips[0][2], raw_g1_clips[0][3], raw_g1_clips[0][4]
-
-    # 2. Crouch-walking clips (medium crouch & deep low-overhang crouch + upright<->crouch transition)
-    cp_mid, cq_mid, cj_mid = transform_to_crouch_walk(base_pos, base_quat, base_q29, g1_spec, crouch_depth=0.48)
-    cp_deep, cq_deep, cj_deep = transform_to_crouch_walk(base_pos, base_quat, base_q29, g1_spec, crouch_depth=0.78)
-    cp_tr, cq_tr, cj_tr = transform_to_crouch_walk(
-        base_pos, base_quat, base_q29, g1_spec, crouch_depth=0.75, transition_only=True
-    )
-    raw_g1_clips.append(("crouch_walk_mid", POSTURE_CROUCH, cp_mid, cq_mid, cj_mid))
-    raw_g1_clips.append(("crouch_walk_deep", POSTURE_CROUCH, cp_deep, cq_deep, cj_deep))
-    raw_g1_clips.append(("crouch_transition", POSTURE_CROUCH, cp_tr, cq_tr, cj_tr))
-
-    # 3. Sidestepping narrow-gap clips (left & right crab-walk with tucked arms)
-    sp_l, sq_l, sj_l = synthesize_sidestep_narrow(g1_spec, num_steps=220, vy=0.36)
-    sp_r, sq_r, sj_r = synthesize_sidestep_narrow(g1_spec, num_steps=220, vy=-0.36)
-    raw_g1_clips.append(("sidestep_left", POSTURE_SIDESTEP, sp_l, sq_l, sj_l))
-    raw_g1_clips.append(("sidestep_right", POSTURE_SIDESTEP, sp_r, sq_r, sj_r))
-
-    # 4. Optional offline Kimodo-G1 clips (`--kimodo_dir`)
+    # Optional offline Kimodo-G1 clips (`--kimodo_dir`)
     if kimodo_dir is not None and kimodo_dir.is_dir():
         for kp in sorted(kimodo_dir.glob("*.csv")):
             r_pos, r_quat, j29 = load_lafan_g1_csv(kp, start_frame=0, num_frames=300, fps_in=30.0)
@@ -425,20 +465,75 @@ def build_all_motions(lafan_dir: Path | None, out_root: Path, kimodo_dir: Path |
             )
             raw_g1_clips.append((f"kimodo_{kp.stem}", p_id, r_pos, r_quat, j29))
 
-    print(f"[CHE DataEngine] Baking 50Hz MuJoCo FK & Retargeting {len(raw_g1_clips)} multi-posture clips (G1 -> Lingxi X2)...")
+    # 2. Embodiment-native zero-penetration, zero-skate IK clips (turning, crouch & sidestep solved natively on G1 & X2!)
+    # Tuple: (name, posture_id, num_steps, vx, vy, wz, crouch_depth, transition_envelope, wz_sin_amp)
+    ik_clip_specs = [
+        ("upright_walk_01", POSTURE_UPRIGHT, 300, 0.56, 0.0, +0.58, 0.0, False, 0.0),
+        ("upright_walk_02", POSTURE_UPRIGHT, 320, 0.56, 0.0, 0.0, 0.0, False, 0.68),
+        ("crouch_walk_mid", POSTURE_CROUCH, 300, 0.36, 0.0, 0.0, 0.55, False, 0.0),
+        ("crouch_walk_deep", POSTURE_CROUCH, 300, 0.36, 0.0, 0.0, 1.00, False, 0.0),
+        ("crouch_transition", POSTURE_CROUCH, 320, 0.38, 0.0, 0.0, 1.00, True, 0.0),
+        ("sidestep_left", POSTURE_SIDESTEP, 240, 0.0, +0.30, 0.0, 0.0, False, 0.0),
+        ("sidestep_right", POSTURE_SIDESTEP, 240, 0.0, -0.30, 0.0, 0.0, False, 0.0),
+    ]
+
+    print(
+        f"[CHE DataEngine] Baking 50Hz zero-penetration MuJoCo FK "
+        f"({len(raw_g1_clips)} mocap + {len(ik_clip_specs)} embodiment-native IK clips per robot)..."
+    )
     for name, posture_id, g1_pos, g1_quat, g1_q29 in raw_g1_clips:
         g1_payload, g1_stats = bake_fk_and_ground_feet_mujoco(
             m_g1, d_g1, g1_spec, g1_pos, g1_quat, g1_q29, posture_id=posture_id, fps=50
         )
         np.savez_compressed(g1_out / f"{name}.npz", **g1_payload)
 
-        # Retarget G1 -> AgiBot Lingxi X2 & bake X2 FK
         x2_q29, x2_pos, x2_quat = retarget_g1_to_x2_canonical(g1_q29, g1_pos, g1_quat)
         x2_payload, x2_stats = bake_fk_and_ground_feet_mujoco(
             m_x2, d_x2, x2_spec, x2_pos, x2_quat, x2_q29, posture_id=posture_id, fps=50
         )
         np.savez_compressed(x2_out / f"{name}.npz", **x2_payload)
+        print(
+            f"  [OK] {name:<20s} (posture={posture_id}) | "
+            f"G1 pelvis_z={g1_stats['mean_pelvis_z']:.3f}m head_max={g1_stats['max_head_z']:.3f}m | "
+            f"X2 pelvis_z={x2_stats['mean_pelvis_z']:.3f}m head_max={x2_stats['max_head_z']:.3f}m"
+        )
 
+    for name, posture_id, n_steps, vx, vy, wz, c_depth, is_trans, wz_sin in ik_clip_specs:
+        g1_pos, g1_quat, g1_q29 = generate_ik_gait_clip(
+            m_g1,
+            d_g1,
+            g1_spec,
+            posture_id,
+            n_steps,
+            vx,
+            vy,
+            wz,
+            crouch_depth=c_depth,
+            transition_envelope=is_trans,
+            wz_sin_amp=wz_sin,
+        )
+        g1_payload, g1_stats = bake_fk_and_ground_feet_mujoco(
+            m_g1, d_g1, g1_spec, g1_pos, g1_quat, g1_q29, posture_id=posture_id, fps=50
+        )
+        np.savez_compressed(g1_out / f"{name}.npz", **g1_payload)
+
+        x2_pos, x2_quat, x2_q29 = generate_ik_gait_clip(
+            m_x2,
+            d_x2,
+            x2_spec,
+            posture_id,
+            n_steps,
+            vx,
+            vy,
+            wz,
+            crouch_depth=c_depth,
+            transition_envelope=is_trans,
+            wz_sin_amp=wz_sin,
+        )
+        x2_payload, x2_stats = bake_fk_and_ground_feet_mujoco(
+            m_x2, d_x2, x2_spec, x2_pos, x2_quat, x2_q29, posture_id=posture_id, fps=50
+        )
+        np.savez_compressed(x2_out / f"{name}.npz", **x2_payload)
         print(
             f"  [OK] {name:<20s} (posture={posture_id}) | "
             f"G1 pelvis_z={g1_stats['mean_pelvis_z']:.3f}m head_max={g1_stats['max_head_z']:.3f}m | "
