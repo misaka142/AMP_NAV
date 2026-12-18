@@ -40,9 +40,10 @@ from che_lab.core.embodiment import (  # noqa: E402
     get_embodiment_spec,
 )
 from che_lab.core.generator_model import SceneConditionedMotionGenerator  # noqa: E402
-from che_lab.core.hierarchical_planner import HierarchicalNavigationPlanner  # noqa: E402
+from che_lab.core.hierarchical_planner import HierarchicalNavigationPlanner, egocentric_goal_to_world  # noqa: E402
 from che_lab.core.kinematic_gait import FootPinnedKinematicGait  # noqa: E402
 from che_lab.core.mjcf_builder import (  # noqa: E402
+    ALL_SCENARIO_NAMES,
     build_arena_mjcf,
     get_mujoco_joint_bindings,
 )
@@ -157,6 +158,39 @@ def _count_obstacle_contacts(model: mujoco.MjModel, data: mujoco.MjData) -> int:
     return hits
 
 
+def _render_planned_path_in_viewer(viewer_ctx, path_xy: np.ndarray, modes: np.ndarray) -> None:
+    """Draw real-time 2.5D A* feasible path & posture modes inside MuJoCo passive viewer (`user_scn`)."""
+    scn = getattr(viewer_ctx, "user_scn", None)
+    if scn is None:
+        return
+    scn.ngeom = 0
+    if path_xy.shape[0] == 0:
+        return
+    # Mode colors: 0=upright (green), 1=crouch (orange), 2=sidestep (cyan)
+    palette = {
+        0: np.array([0.20, 0.90, 0.35, 0.80], dtype=np.float32),
+        1: np.array([0.98, 0.62, 0.12, 0.90], dtype=np.float32),
+        2: np.array([0.15, 0.82, 0.98, 0.90], dtype=np.float32),
+    }
+    stride = max(1, len(path_xy) // 45)
+    eye3 = np.eye(3, dtype=np.float64).reshape(-1)
+    size = np.array([0.032, 0.0, 0.0], dtype=np.float64)
+    for idx in range(0, len(path_xy), stride):
+        if scn.ngeom >= scn.maxgeom - 1:
+            break
+        pt = path_xy[idx]
+        m = int(modes[idx]) if idx < len(modes) else 0
+        mujoco.mjv_initGeom(
+            scn.geoms[scn.ngeom],
+            mujoco.mjtGeom.mjGEOM_SPHERE,
+            size,
+            np.array([float(pt[0]), float(pt[1]), 0.045], dtype=np.float64),
+            eye3,
+            palette.get(m, palette[0]),
+        )
+        scn.ngeom += 1
+
+
 def run_mujoco_sim2sim_episode(
     robot_name: str = "g1",
     dof_mode: int = 29,
@@ -164,13 +198,30 @@ def run_mujoco_sim2sim_episode(
     arch: str = "hierarchical_posture",
     policy_ckpt: Path | None = None,
     generator_ckpt: Path | None = None,
-    max_steps_50hz: int = 1200,
+    max_steps_50hz: int = 1650,
     sim_dt: float = 0.002,
     use_viewer: bool = False,
+    seed: int = 0,
+    rel_goal_body_xy: tuple[float, float] | None = None,
 ) -> Sim2SimEvalReport:
-    """Execute a 500Hz physics + 50Hz policy + 10Hz planner/generator closed-loop episode in MuJoCo."""
+    """Execute a 500Hz physics + 50Hz policy + 10Hz mapless 2.5D planner closed-loop episode in MuJoCo."""
     spec = get_embodiment_spec(robot_name, dof_mode=dof_mode)
-    model, data, scen = build_arena_mjcf(spec.robot_name, scenario=scenario_name, sim_dt=sim_dt)
+    # If caller specifies an egocentric relative goal `(dx_body, dy_body)` from robot initial pose `(start_xy, yaw=0)`,
+    # compute world target before compiling MJCF so the green goal sphere sits at the exact requested point!
+    goal_override: tuple[float, float] | None = None
+    if rel_goal_body_xy is not None:
+        goal_override = egocentric_goal_to_world(
+            np.array([0.0, 0.0, spec.nominal_pelvis_z], dtype=np.float64),
+            np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+            rel_goal_body_xy,
+        )
+    model, data, scen = build_arena_mjcf(
+        spec.robot_name,
+        scenario=scenario_name,
+        sim_dt=sim_dt,
+        seed=seed,
+        goal_override_xy=goal_override,
+    )
     decimation = max(1, int(round(0.02 / sim_dt)))
 
     qpos_adrs, qvel_adrs, ctrl_idxs = get_mujoco_joint_bindings(model, spec.canonical_joint_names)
@@ -356,6 +407,8 @@ def run_mujoco_sim2sim_episode(
                 break
 
             if viewer_ctx is not None:
+                path_xy, path_modes = planner.get_debug_path()
+                _render_planned_path_in_viewer(viewer_ctx, path_xy, path_modes)
                 viewer_ctx.cam.lookat[0] = float(data.qpos[0])
                 viewer_ctx.cam.lookat[1] = float(data.qpos[1])
                 viewer_ctx.cam.lookat[2] = max(0.50, float(data.qpos[2]))
@@ -384,13 +437,13 @@ def run_mujoco_sim2sim_episode(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run CHE MuJoCo 500Hz Sim-to-Sim Multi-Posture Navigation Verification.")
-    parser.add_argument("--robot", type=str, default="g1", choices=["g1", "x2"])
+    parser.add_argument("--robot", type=str, default="x2", choices=["g1", "x2"])
     parser.add_argument("--dof_mode", type=int, default=29, choices=[29, 23])
     parser.add_argument(
         "--scenario",
         type=str,
-        default="mixed_corridor",
-        choices=["empty", "pillars_flat", "low_overhang", "narrow_gap", "mixed_corridor"],
+        default="generalized_zig_zag",
+        choices=list(ALL_SCENARIO_NAMES),
     )
     parser.add_argument(
         "--arch",
@@ -400,10 +453,20 @@ def main() -> None:
     )
     parser.add_argument("--policy_ckpt", type=Path, default=None)
     parser.add_argument("--generator_ckpt", type=Path, default=None)
-    parser.add_argument("--max_steps", type=int, default=1200)
+    parser.add_argument("--max_steps", type=int, default=1650)
+    parser.add_argument("--seed", type=int, default=0, help="Random seed for `random_generalized` scenario.")
+    parser.add_argument(
+        "--rel_goal",
+        type=float,
+        nargs=2,
+        default=None,
+        metavar=("DX_BODY", "DY_BODY"),
+        help="Target point (m) relative to robot initial body frame (+X forward, +Y left), e.g. `--rel_goal 5.2 0.8`.",
+    )
     parser.add_argument("--viewer", action="store_true", help="Launch interactive 3D MuJoCo viewer window.")
     args = parser.parse_args()
 
+    rel_goal = (float(args.rel_goal[0]), float(args.rel_goal[1])) if args.rel_goal is not None else None
     rep = run_mujoco_sim2sim_episode(
         robot_name=args.robot,
         dof_mode=args.dof_mode,
@@ -413,6 +476,8 @@ def main() -> None:
         generator_ckpt=args.generator_ckpt,
         max_steps_50hz=args.max_steps,
         use_viewer=args.viewer,
+        seed=args.seed,
+        rel_goal_body_xy=rel_goal,
     )
     print(
         f"[CHE Sim2Sim] robot={rep.robot_name} ({rep.dof_mode}-DoF) | scenario={rep.scenario_name} | arch={rep.arch}\n"

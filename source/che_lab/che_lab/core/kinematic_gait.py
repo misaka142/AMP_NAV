@@ -246,17 +246,17 @@ def compute_upper_body_pose(
     q_up[j_idx["left_elbow_joint"]] = 0.65 if is_g1 else -0.92
     q_up[j_idx["right_elbow_joint"]] = 0.65 if is_g1 else -0.92
 
-    # 2. Crouch athletic pose (arms abducted outward + flexed high to clear raised thighs/knees)
+    # 2. Crouch athletic pose (compact tucked elbows clear thighs while keeping narrow width near tunnel walls)
     q_cr = q.copy()
     q_cr[j_idx["waist_pitch_joint"]] = 0.36 if is_g1 else 0.27
-    q_cr[j_idx["left_shoulder_pitch_joint"]] = 0.24 + 0.06 * swing_phase_signed
-    q_cr[j_idx["right_shoulder_pitch_joint"]] = 0.24 - 0.06 * swing_phase_signed
-    q_cr[j_idx["left_shoulder_roll_joint"]] = 0.36
-    q_cr[j_idx["right_shoulder_roll_joint"]] = -0.36
-    q_cr[j_idx["left_shoulder_yaw_joint"]] = -0.10
-    q_cr[j_idx["right_shoulder_yaw_joint"]] = 0.10
-    q_cr[j_idx["left_elbow_joint"]] = 0.92 if is_g1 else -0.65
-    q_cr[j_idx["right_elbow_joint"]] = 0.92 if is_g1 else -0.65
+    q_cr[j_idx["left_shoulder_pitch_joint"]] = 0.18 + 0.05 * swing_phase_signed
+    q_cr[j_idx["right_shoulder_pitch_joint"]] = 0.18 - 0.05 * swing_phase_signed
+    q_cr[j_idx["left_shoulder_roll_joint"]] = 0.16
+    q_cr[j_idx["right_shoulder_roll_joint"]] = -0.16
+    q_cr[j_idx["left_shoulder_yaw_joint"]] = 0.0
+    q_cr[j_idx["right_shoulder_yaw_joint"]] = 0.0
+    q_cr[j_idx["left_elbow_joint"]] = 0.95 if is_g1 else -0.82
+    q_cr[j_idx["right_elbow_joint"]] = 0.95 if is_g1 else -0.82
 
     # 3. Sidestep tucked-arm narrow-doorway pose (arms hanging tightly along lateral thighs `Y_body`)
     q_si = q.copy()

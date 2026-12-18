@@ -1,5 +1,19 @@
 # `CHE`：面向 Unitree G1 与智元灵犀 X2 的人形机器人多姿态自主避障导航系统
 
+## 必读：课题目标与验收指标
+
+> **课题任务**：面向人形机器人自主导航任务，利用强化学习、模仿学习、生成式等模型，使人形机器人完成点到点的避障导航任务。感知可使用深度相机或者雷达，实现人形机器人侧身、下蹲前进等姿态完成避障导航任务。前期可通过简单的分层策略实现，后期实现单个 policy 或者上层 generator + 下层 tracker 的方式实现多场景导航任务（参考 MotionBricks 与 Kimodo），并完成 Sim-to-Sim 的迁移。前期建议使用 G1，效果较好可以迁移到灵犀 X2 上，可帮助在灵犀 X2 上部署真机。
+>
+> **拓展方向**：如若有兴趣可与操作任务相结合，实现自主的导航避障 + 操作，如自主搬运、自主抓取。
+
+**四项核心验收指标与当前方案对应关系**：
+1. **基于 AMP 实现简单的直立行走速度控制任务与分层导航**：对应 `CHE-{G1,X2}-AMP-Vel-v0` + 10Hz 分层规划器（`hierarchical_vel`）。
+2. **针对多姿态避障场景进行训练**：对应分层 5D 多姿态 AMP（`CHE-{G1,X2}-AMP-Posture-v0`）、端到端 105 束 3D 射线单策略（`CHE-{G1,X2}-Nav-Perceptive-v0`）、以及 10Hz 场景条件扩散 Generator + 50Hz 纯本体 SuperMimic Tracker（`scripts/train_generator.py` + `scripts/train_supermimic_tracker.py`）。
+3. **完成 Sim-to-Sim 的迁移**：对应 `scripts/sim2sim/run_mujoco_nav.py`（IsaacLab PhysX 导出策略 → MuJoCo 500Hz 真实动力学闭环验收，覆盖 G1 与灵犀 X2）。
+4. **可帮助完成灵犀 X2 的真机验证**：对应 `deploy/agibot_x2/x2_deploy_bridge.py`（31 电机含头部关节重排、`BOOT_RAMP → ACTIVE_POLICY → DAMPING_ESTOP` 安全急停状态机与实时点云转 105 束射线接口；真机前仍需补齐域随机化与官方 `AimDK_X2` / ROS 2 通信回调）。
+
+---
+
 本工程基于开源 **`Renforce-Dynamics/beyondAMP`**（`IsaacLab v2.3.0` + `rsl_rl_amp`）深度改造，融合 **Kimodo** 的根-体两阶段解耦扩散思想与 **MotionBricks** 的实时流式原语生成范式，实现人形机器人通过**直立绕行、低头深蹲（过悬空矮梁）、转体 90° 收臂侧身蟹行（过窄门缝）**完成点到点三维避障导航，并原生支持 **Unitree G1 → 智元灵犀 X2（`AgibotTech/agibot_x2_urdf`）** 跨机型迁移、**MuJoCo 500Hz Sim-to-Sim** 异构验证及真机安全部署桥接。
 
 > **验证边界说明**：本仓库已完成本地 Windows `DRL_env`（PyTorch CUDA + MuJoCo 4.0）全套核心算法测试、三维射线几何同构验证、10Hz 条件扩散运动生成器训练收敛，以及 G1 与灵犀 X2 在 MuJoCo 复合障碍跑道（矮梁+窄门+立柱）的闭环测试；完整 `IsaacLab v2.3.0` 大规模强化学习策略权重需按标准工作流在组内 Linux GPU 服务器上完成长周期训练后下载回本地验收。
