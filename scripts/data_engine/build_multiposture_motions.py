@@ -429,6 +429,11 @@ def bake_fk_and_ground_feet_mujoco(
 
 
 def build_all_motions(lafan_dir: Path | None, out_root: Path, kimodo_dir: Path | None = None) -> None:
+    if (out_root / "x2_ultra" / "validation.json").exists():
+        raise FileExistsError(
+            "Refusing to mix legacy motions into the validated X2 bank. "
+            "Pass a fresh --out_dir or rebuild X2 with build_x2_motions.py --out <new-directory>."
+        )
     g1_spec = get_embodiment_spec("g1", dof_mode=29)
     x2_spec = get_embodiment_spec("x2", dof_mode=29)
 

@@ -206,7 +206,7 @@ class AMPPPO:
                     policy_d, -1 * torch.ones(policy_d.size(), device=self.device))
                 amp_loss = 0.5 * (expert_loss + policy_loss)
                 grad_pen_loss = self.discriminator.compute_grad_pen(
-                    *sample_amp_expert, lambda_=10)
+                    expert_state, expert_next_state, lambda_=10)
 
                 # Compute total loss.
                 loss = (
@@ -225,8 +225,9 @@ class AMPPPO:
                     self.actor_critic.std.data = self.actor_critic.std.data.clamp(min=self.min_std)
 
                 if self.amp_normalizer is not None:
-                    self.amp_normalizer.update(policy_state.cpu().numpy())
-                    self.amp_normalizer.update(expert_state.cpu().numpy())
+                    # Fit raw observations, never feed normalized values back into the moments.
+                    self.amp_normalizer.update(sample_amp_policy[0].cpu().numpy())
+                    self.amp_normalizer.update(sample_amp_expert[0].cpu().numpy())
 
                 mean_value_loss += value_loss.item()
                 mean_surrogate_loss += surrogate_loss.item()

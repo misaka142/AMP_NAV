@@ -33,6 +33,7 @@ from che_lab.core.embodiment import (
 )
 from che_lab.core.obs_builder import TaskObsMode, build_obs_torch, get_policy_obs_dim, quat_rotate_inverse_torch
 from che_lab.core.perception import DEFAULT_RAY_CFG, quat_wxyz_to_yaw_torch, raycast_boxes_torch
+from che_lab.core.walking_reward import WalkingReward
 from .robots_cfg import build_isaaclab_robot_cfg
 
 
@@ -117,6 +118,12 @@ class CHENavigationDirectEnv(DirectRLEnv):
         self.torso_body_id = int(torso_ids[0])
         foot_ids, _ = self.robot.find_bodies(list(self.robot_spec.foot_body_names), preserve_order=True)
         self.foot_body_ids = torch.tensor(foot_ids, dtype=torch.long, device=self.device)
+        self.walking = None
+        if self.robot_spec.robot_name == "x2" and cfg.obs_mode == "posture_5d":
+            # ContactSensor and Articulation have independent body orderings.
+            sensor_ids, _ = self.contact_sensor.find_bodies(list(self.robot_spec.foot_body_names), preserve_order=True)
+            self.foot_sensor_ids = torch.tensor(sensor_ids, dtype=torch.long, device=self.device)
+            self.walking = WalkingReward(self.num_envs, self.device, self.step_dt)
         key_ids, _ = self.robot.find_bodies(list(self.robot_spec.key_body_names), preserve_order=True)
         self.key_body_ids = torch.tensor(key_ids, dtype=torch.long, device=self.device)
 
@@ -339,11 +346,23 @@ class CHENavigationDirectEnv(DirectRLEnv):
             q_can = self.robot.data.joint_pos[:, self.canonical_joint_ids]
             arm_spread = torch.abs(q_can[:, 16]) + torch.abs(q_can[:, 23])  # left & right shoulder_roll
             side_tuck_rew = is_side * 0.4 * torch.exp(-arm_spread / 0.20)
+            gait_reward = 0.0
+            if self.walking is not None:
+                data = self.robot.data
+                gait_reward, metrics = self.walking.step(
+                    self.commands_5d, quat_wxyz_to_yaw_torch(data.root_quat_w),
+                    data.body_pos_w[:, self.foot_body_ids], data.body_lin_vel_w[:, self.foot_body_ids],
+                    self.contact_sensor.data.net_forces_w[:, self.foot_sensor_ids, 2],
+                    data.root_lin_vel_w[:, 2], data.projected_gravity_b[:, 1],
+                )
+                metrics["steps_per_s"] = metrics.pop("step") / self.step_dt
+                self.extras["log"] = {f"gait/{key}": val.mean() for key, val in metrics.items()}
             return (
                 1.4 * torch.exp(-vel_err / 0.25)
                 + 0.7 * torch.exp(-yaw_err / 0.25)
                 + 1.2 * torch.exp(-h_err / 0.015)
                 + side_tuck_rew
+                + gait_reward
                 - reg
             )
 
@@ -384,6 +403,8 @@ class CHENavigationDirectEnv(DirectRLEnv):
         if env_ids is None or len(env_ids) == self.num_envs:
             env_ids = self.robot._ALL_INDICES
         super()._reset_idx(env_ids)
+        if self.walking is not None:
+            self.walking.reset(env_ids)
         n = len(env_ids)
         origins = self.scene.env_origins[env_ids]
 

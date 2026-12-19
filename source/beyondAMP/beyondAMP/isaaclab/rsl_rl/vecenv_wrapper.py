@@ -74,8 +74,12 @@ class RslRlVecEnvWrapper(VecEnv):
             self.num_privileged_obs = self.unwrapped.observation_manager.group_obs_dim["critic"][0]
         elif "critic" in self.unwrapped.single_observation_space:
             self.num_privileged_obs = gym.spaces.flatdim(self.unwrapped.single_observation_space["critic"])
+        elif getattr(self.unwrapped, "single_state_space", None) is not None:
+            self.num_privileged_obs = gym.spaces.flatdim(self.unwrapped.single_state_space)
+        elif isinstance(getattr(self.unwrapped.cfg, "state_space", None), int) and self.unwrapped.cfg.state_space > 0:
+            self.num_privileged_obs = int(self.unwrapped.cfg.state_space)
         else:
-            self.num_privileged_obs = 0
+            self.num_privileged_obs = None
 
         # modify the action space to the clip range
         self._modify_action_space()

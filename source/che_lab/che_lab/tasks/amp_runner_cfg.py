@@ -84,7 +84,8 @@ def build_che_amp_runner_cfg(
             num_postures=3,
         )
         amp_discr_hidden_dims = [256, 256]
-        amp_reward_coef = 0.5
+        # Before lerp, the posture task pays up to 3.3 per frame even without a step.
+        amp_reward_coef = 1.5 if spec.robot_name == "x2" and obs_mode == "posture_5d" else 0.5
         amp_task_reward_lerp = 0.65 if obs_mode == "perceptive_nav" else 0.55
         amp_min_normalized_std = 0.02
 
