@@ -108,9 +108,12 @@ class AMPPPO:
         if 'time_outs' in infos:
             self.transition.rewards += self.gamma * torch.squeeze(self.transition.values * infos['time_outs'].unsqueeze(1).to(self.device), 1)
 
-        not_done_idxs = (dones == False).nonzero().squeeze()
-        self.amp_storage.insert(
-            self.amp_transition.observations, amp_obs)
+        valid = infos.get("amp_valid")
+        if valid is None:
+            self.amp_storage.insert(self.amp_transition.observations, amp_obs)
+        else:
+            # PPO still gets every transition, including failures and startup.
+            self.amp_storage.insert(self.amp_transition.observations[valid], amp_obs[valid])
 
         # Record the transition
         self.storage.add_transitions(self.transition)

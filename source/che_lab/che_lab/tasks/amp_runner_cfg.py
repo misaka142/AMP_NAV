@@ -8,7 +8,8 @@ from isaaclab.utils import configclass
 
 from beyondAMP.isaaclab.rsl_rl.configs.amp_cfg import AMPPPOAlgorithmCfg, AMPRunnerCfg
 from beyondAMP.isaaclab.rsl_rl.configs.rl_cfg import RslRlPpoActorCriticCfg
-from beyondAMP.motion.motion_dataset import MotionDatasetCfg
+from beyondAMP.motion.motion_dataset import MotionDataset, MotionDatasetCfg
+from che_lab.core.x2_amp import X2MotionDataset, X2_TERMS
 from che_lab.core.embodiment import CHE_ROOT, get_embodiment_spec
 from che_lab.core.obs_builder import TaskObsMode
 
@@ -42,6 +43,7 @@ def build_che_amp_runner_cfg(
 ) -> AMPRunnerCfg:
     """Construct a complete `beyondAMP` `AMPRunnerCfg` tailored to the embodiment and navigation phase."""
     spec = get_embodiment_spec(robot_name, dof_mode=dof_mode)
+    x2_walk = spec.robot_name == "x2" and obs_mode == "posture_5d"
     terms = CONDITIONED_AMP_TERMS if obs_mode == "posture_5d" else BASE_AMP_TERMS
     hidden = [512, 256, 128] if obs_mode in ("perceptive_nav", "universal_tracker") else [256, 256, 128]
 
@@ -75,18 +77,19 @@ def build_che_amp_runner_cfg(
             amp_replay_buffer_size=120000,
         )
         amp_data = MotionDatasetCfg(
+            class_type=X2MotionDataset if x2_walk else MotionDataset,
             motion_files=_resolve_motion_files(spec.robot_name, obs_mode),
-            body_names=list(spec.key_body_names),
-            amp_obs_terms=terms,
+            body_names=list(spec.foot_body_names if x2_walk else spec.key_body_names),
+            amp_obs_terms=X2_TERMS if x2_walk else terms,
             anchor_name=spec.pelvis_body_name,
             joint_names=list(spec.active_joint_names),
             balance_postures=(obs_mode != "vel_3d"),
             num_postures=3,
         )
         amp_discr_hidden_dims = [256, 256]
-        # Before lerp, the posture task pays up to 3.3 per frame even without a step.
-        amp_reward_coef = 1.5 if spec.robot_name == "x2" and obs_mode == "posture_5d" else 0.5
-        amp_task_reward_lerp = 0.65 if obs_mode == "perceptive_nav" else 0.55
+        # For X2 the style score is multiplied by measured locomotion evidence.
+        amp_reward_coef = 2.0 if x2_walk else 0.5
+        amp_task_reward_lerp = 0.50 if x2_walk else (0.65 if obs_mode == "perceptive_nav" else 0.55)
         amp_min_normalized_std = 0.02
 
     cfg = DynamicCHEAMPRunnerCfg()

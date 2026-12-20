@@ -34,6 +34,7 @@ from che_lab.core.embodiment import (
 from che_lab.core.obs_builder import TaskObsMode, build_obs_torch, get_policy_obs_dim, quat_rotate_inverse_torch
 from che_lab.core.perception import DEFAULT_RAY_CFG, quat_wxyz_to_yaw_torch, raycast_boxes_torch
 from che_lab.core.walking_reward import WalkingReward
+from che_lab.core.x2_amp import X2MotionDataset, foot_features
 from .robots_cfg import build_isaaclab_robot_cfg
 
 
@@ -76,6 +77,7 @@ class CHENavigationEnvCfg(DirectRLEnvCfg):
     ray_dropout_prob: float = 0.03
     action_rate_penalty: float = 0.01
     torque_penalty: float = 2.0e-6
+    x2_reference_start_probability: float = .30
 
     def __post_init__(self):
         spec = get_embodiment_spec(self.robot_name, self.dof_mode)
@@ -240,6 +242,11 @@ class CHENavigationDirectEnv(DirectRLEnv):
         if self.cfg.obs_mode == "posture_5d":
             pids = self.commands_5d[:, 4].round().to(torch.long).clamp(0, 2)
             terms.append(torch.nn.functional.one_hot(pids, num_classes=3).to(torch.float32))
+            if self.walking is not None:
+                data = self.robot.data
+                terms.append(foot_features(data.root_pos_w, quat_wxyz_to_yaw_torch(data.root_quat_w),
+                                           data.body_pos_w[:, self.foot_body_ids],
+                                           data.body_lin_vel_w[:, self.foot_body_ids]))
         return torch.cat(terms, dim=-1)
 
     def _get_observations(self) -> dict[str, torch.Tensor]:
@@ -338,31 +345,32 @@ class CHENavigationDirectEnv(DirectRLEnv):
             return 1.5 * torch.exp(-vel_err / 0.25) + 0.8 * torch.exp(-yaw_err / 0.25) - flat_pen - reg
 
         if self.cfg.obs_mode == "posture_5d":
-            vel_err = torch.sum(torch.square(lin_v[:, :2] - self.commands_5d[:, :2]), dim=-1)
-            yaw_err = torch.square(ang_v[:, 2] - self.commands_5d[:, 2])
-            h_err = torch.square(pelvis_z - self.commands_5d[:, 3])
             # Encourage compact tucked arms when posture == POSTURE_SIDESTEP
-            is_side = (self.commands_5d[:, 4].round() == POSTURE_SIDESTEP).to(torch.float32)
             q_can = self.robot.data.joint_pos[:, self.canonical_joint_ids]
             arm_spread = torch.abs(q_can[:, 16]) + torch.abs(q_can[:, 23])  # left & right shoulder_roll
-            side_tuck_rew = is_side * 0.4 * torch.exp(-arm_spread / 0.20)
-            gait_reward = 0.0
             if self.walking is not None:
                 data = self.robot.data
-                gait_reward, metrics = self.walking.step(
+                reward, metrics = self.walking.task(
                     self.commands_5d, quat_wxyz_to_yaw_torch(data.root_quat_w),
+                    pelvis_pos, ang_v[:, 2], arm_spread,
                     data.body_pos_w[:, self.foot_body_ids], data.body_lin_vel_w[:, self.foot_body_ids],
                     self.contact_sensor.data.net_forces_w[:, self.foot_sensor_ids, 2],
                     data.root_lin_vel_w[:, 2], data.projected_gravity_b[:, 1],
                 )
                 metrics["steps_per_s"] = metrics.pop("step") / self.step_dt
+                self.extras["amp_style_weight"] = metrics["style_gate"]
                 self.extras["log"] = {f"gait/{key}": val.mean() for key, val in metrics.items()}
+                return reward - reg
+            vel_err = torch.sum(torch.square(lin_v[:, :2] - self.commands_5d[:, :2]), dim=-1)
+            yaw_err = torch.square(ang_v[:, 2] - self.commands_5d[:, 2])
+            h_err = torch.square(pelvis_z - self.commands_5d[:, 3])
+            is_side = (self.commands_5d[:, 4].round() == POSTURE_SIDESTEP).to(torch.float32)
+            side_tuck_rew = is_side * 0.4 * torch.exp(-arm_spread / 0.20)
             return (
                 1.4 * torch.exp(-vel_err / 0.25)
                 + 0.7 * torch.exp(-yaw_err / 0.25)
                 + 1.2 * torch.exp(-h_err / 0.015)
                 + side_tuck_rew
-                + gait_reward
                 - reg
             )
 
@@ -460,6 +468,17 @@ class CHENavigationDirectEnv(DirectRLEnv):
             self.commands_5d[env_ids, 1] = vy
             self.commands_5d[env_ids, 2] = wz
             self.commands_5d[env_ids, 3] = tz
+            # Only the training wrapper attaches a motion bank. Plain policy playback starts standing.
+            bank = getattr(self, "motion_dataset", None)
+            if self.walking is not None and isinstance(bank, X2MotionDataset):
+                selected = env_ids[torch.rand(n, device=self.device) < self.cfg.x2_reference_start_probability]
+                if selected.numel():
+                    frames, _ = bank.sample_batch(len(selected))
+                    pose = torch.cat((bank.anchor_pos_w[frames], bank.anchor_quat_w[frames]), dim=-1)
+                    pose[:, :2] = 0.  # keep the environment origin, preserve height and heading
+                    vel = torch.cat((bank.anchor_lin_vel_w[frames], bank.anchor_ang_vel_w[frames]), dim=-1)
+                    self.reset_to_reference_frames(selected, pose, vel, bank.joint_pos[frames], bank.joint_vel[frames])
+                    self.commands_5d[selected] = bank.reset_commands[frames]
 
         elif self.cfg.obs_mode == "perceptive_nav":
             self._randomize_3d_obstacles_for_envs(env_ids, origins)
@@ -558,4 +577,6 @@ class CHENavigationDirectEnv(DirectRLEnv):
         self.actions[env_ids] = 0.0
         self.prev_actions[env_ids] = 0.0
         self.episode_length_buf[env_ids] = 0
+        if self.walking is not None:
+            self.walking.reset(env_ids)
         self.obstacle_hit_buf[env_ids] = False

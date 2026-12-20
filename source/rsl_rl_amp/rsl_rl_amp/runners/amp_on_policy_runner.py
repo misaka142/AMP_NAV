@@ -13,7 +13,7 @@ import torch
 from rsl_rl_amp.algorithms import AMPPPO, PPO, AMPPPOWeighted
 from rsl_rl_amp.modules import ActorCritic, ActorCriticRecurrent
 from rsl_rl_amp.env import VecEnv
-from rsl_rl_amp.modules.amp_discriminator import AMPDiscriminator
+from rsl_rl_amp.modules.amp_discriminator import AMPDiscriminator, AMPHistory
 from rsl_rl_amp.utils.utils import Normalizer
 
 from beyondAMP.motion.motion_dataset import MotionDataset
@@ -51,7 +51,13 @@ class AMPOnPolicyRunner:
                                                         **self.policy_cfg).to(self.device)
 
         amp_data = env.motion_dataset
-        amp_obs_dim = env.get_amp_observations().shape[-1] # amp_data.observation_dim
+        self.history_offsets = getattr(amp_data, "history_offsets", (0,))
+        amp_obs_dim = env.get_amp_observations().shape[-1] * len(self.history_offsets)
+        if len(self.history_offsets) > 1 and amp_obs_dim != amp_data.observation_dim:
+            raise ValueError(f"AMP policy/expert dimensions differ: {amp_obs_dim} vs {amp_data.observation_dim}")
+        if len(self.history_offsets) > 1:
+            print(f"[AMP] {len(amp_data.motion_files)} clips, {len(amp_data.index_t)} windows, "
+                  f"{2 * amp_obs_dim} discriminator inputs, offsets {self.history_offsets}")
         amp_normalizer = Normalizer(amp_obs_dim)
         discriminator = AMPDiscriminator(
             amp_obs_dim * 2,
@@ -91,6 +97,10 @@ class AMPOnPolicyRunner:
         amp_obs = self.env.get_amp_observations()
         critic_obs = privileged_obs if privileged_obs is not None else obs
         obs, critic_obs, amp_obs = obs.to(self.device), critic_obs.to(self.device), amp_obs.to(self.device)
+        history = None
+        if len(self.history_offsets) > 1:
+            history = AMPHistory(amp_obs, self.history_offsets)
+            amp_obs = history.state()
         self.alg.actor_critic.train() # switch to train mode (for dropout for example)
         self.alg.discriminator.train()
 
@@ -112,18 +122,27 @@ class AMPOnPolicyRunner:
                 for i in range(self.num_steps_per_env):
                     actions = self.alg.act(obs, critic_obs, amp_obs)
                     obs, privileged_obs, rewards, dones, infos, reset_env_ids, terminal_amp_states = self.env.step(actions, not_amp=False)
-                    next_amp_obs = self.env.get_amp_observations()
+                    next_amp_obs = (infos["observations"]["amp"] if history is not None and "observations" in infos
+                                    else self.env.get_amp_observations())
 
                     critic_obs = privileged_obs if privileged_obs is not None else obs
                     obs, critic_obs, next_amp_obs, rewards, dones = obs.to(self.device), critic_obs.to(self.device), next_amp_obs.to(self.device), rewards.to(self.device), dones.to(self.device)
 
-                    # Account for terminal states.
-                    next_amp_obs_with_term = torch.clone(next_amp_obs)
-                    next_amp_obs_with_term[reset_env_ids] = terminal_amp_states
+                    style_weight = None
+                    if history is not None:
+                        # IsaacLab auto-resets before returning observations. A reset is not a motion.
+                        next_amp_obs, valid = history.advance(next_amp_obs, dones)
+                        infos["amp_valid"] = valid
+                        style_weight = infos["amp_style_weight"].to(self.device) * valid
+                        next_amp_obs_with_term = next_amp_obs
+                    else:
+                        next_amp_obs_with_term = torch.clone(next_amp_obs)
+                        next_amp_obs_with_term[reset_env_ids] = terminal_amp_states
 
                     lerp_rewards, d_logits, amp_rewards = self.alg.discriminator.predict_amp_reward(
-                        amp_obs, next_amp_obs_with_term, rewards, normalizer=self.alg.amp_normalizer)
-                    amp_obs = torch.clone(next_amp_obs)
+                        amp_obs, next_amp_obs_with_term, rewards, normalizer=self.alg.amp_normalizer,
+                        style_weight=style_weight)
+                    amp_obs = next_amp_obs if history is not None else torch.clone(next_amp_obs)
                     self.alg.process_env_step(lerp_rewards, dones, infos, next_amp_obs_with_term)
                     
                     if self.log_dir is not None:
@@ -267,6 +286,11 @@ class AMPOnPolicyRunner:
 
     def load(self, path, load_optimizer=True):
         loaded_dict = torch.load(path, map_location=self.device, weights_only=False)
+        saved = loaded_dict["discriminator_state_dict"]["trunk.0.weight"].shape[1]
+        expected = self.alg.discriminator.input_dim
+        if saved != expected:
+            raise ValueError(f"Incompatible AMP discriminator inputs: checkpoint {saved}, task {expected}. "
+                             "Start a new run without --resume_ckpt.")
         self.alg.actor_critic.load_state_dict(loaded_dict['model_state_dict'])
         self.alg.discriminator.load_state_dict(loaded_dict['discriminator_state_dict'])
         self.alg.amp_normalizer = loaded_dict['amp_normalizer']

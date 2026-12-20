@@ -6,6 +6,29 @@ from torch import autograd
 from rsl_rl_amp.utils import utils
 
 
+class AMPHistory:
+    """Sample identical time offsets on the policy and expert sides of an AMP pair."""
+
+    def __init__(self, initial, offsets):
+        self.offsets = tuple(offsets)
+        self.frames = initial.unsqueeze(0).repeat(max(offsets) + 1, 1, 1)
+        self.age = torch.zeros(len(initial), dtype=torch.long, device=initial.device)
+        self.cursor = 0
+
+    def state(self):
+        return torch.cat([self.frames[(self.cursor - lag) % len(self.frames)]
+                          for lag in self.offsets], dim=-1)
+
+    def advance(self, frame, dones):
+        reset = dones.bool()
+        valid = ~reset & (self.age >= max(self.offsets))
+        self.age = torch.where(reset, 0, self.age + 1)
+        self.cursor = (self.cursor + 1) % len(self.frames)
+        self.frames[self.cursor].copy_(frame)
+        torch.where(reset[None, :, None], frame[None], self.frames, out=self.frames)
+        return self.state(), valid
+
+
 class AMPDiscriminator(nn.Module):
     def __init__(
             self, input_dim, amp_reward_coef, hidden_layer_sizes, device, task_reward_lerp=0.0):
@@ -53,7 +76,7 @@ class AMPDiscriminator(nn.Module):
         return grad_pen
 
     def predict_amp_reward(
-            self, state, next_state, task_reward, normalizer=None):
+            self, state, next_state, task_reward, normalizer=None, style_weight=None):
         with torch.no_grad():
             self.eval()
             if normalizer is not None:
@@ -62,6 +85,8 @@ class AMPDiscriminator(nn.Module):
 
             d = self.amp_linear(self.trunk(torch.cat([state, next_state], dim=-1)))
             amp_reward = self.amp_reward_coef * torch.clamp(1 - (1/4) * torch.square(d - 1), min=0)
+            if style_weight is not None:
+                amp_reward = amp_reward * style_weight.reshape_as(amp_reward).clamp(0., 1.)
             reward = amp_reward
             if self.task_reward_lerp > 0:
                 reward = self._lerp_reward(reward, task_reward.unsqueeze(-1))
