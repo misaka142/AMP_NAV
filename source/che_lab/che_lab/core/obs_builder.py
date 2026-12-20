@@ -22,13 +22,13 @@ from .perception import DEFAULT_RAY_CFG
 TaskObsMode = Literal["vel_3d", "posture_5d", "perceptive_nav", "universal_tracker"]
 
 
-def get_policy_obs_dim(spec: EmbodimentSpec, mode: TaskObsMode) -> int:
+def get_policy_obs_dim(spec: EmbodimentSpec, mode: TaskObsMode, *, height_error: bool = False) -> int:
     """Return exact policy observation dimension for a given embodiment & task mode."""
     D = spec.num_actions
     if mode == "vel_3d":
         return 9 + 3 * D
     if mode == "posture_5d":
-        return 14 + 3 * D
+        return 14 + 3 * D + int(height_error)
     if mode == "perceptive_nav":
         return 10 + 3 * D + DEFAULT_RAY_CFG.num_rays
     if mode == "universal_tracker":
@@ -94,13 +94,15 @@ def build_obs_posture_5d_np(
     joint_pos_active: np.ndarray,
     joint_vel_active: np.ndarray,
     last_action: np.ndarray,
+    *,
+    height_error: bool = False,
 ) -> np.ndarray:
-    """Phase 2A (Criterion 2 Hierarchical): `14 + 3*D` posture-conditioned AMP observation."""
+    """Posture v1 appends signed height error, scaled in units of 10 cm."""
     q_rel = joint_pos_active - spec.default_active_pos
     posture_id = int(round(float(cmd_5d[4])))
     onehot = np.zeros(3, dtype=np.float32)
     onehot[max(0, min(2, posture_id))] = 1.0
-    return np.concatenate(
+    obs = np.concatenate(
         [
             base_ang_vel_b * 0.25,
             projected_gravity_b,
@@ -114,6 +116,10 @@ def build_obs_posture_5d_np(
         ],
         axis=-1,
     ).astype(np.float32)
+    if height_error:
+        error = np.clip((pelvis_z - cmd_5d[3]) / .10, -3., 3.)
+        return np.concatenate([obs, np.array([error], dtype=np.float32)])
+    return obs
 
 
 def build_obs_perceptive_nav_np(
@@ -197,6 +203,8 @@ def build_obs_torch(
     ref_root_delta_4d: torch.Tensor | None = None,
     ref_joint_pos_active: torch.Tensor | None = None,
     default_active_pos: torch.Tensor | None = None,
+    *,
+    height_error: bool = False,
 ) -> torch.Tensor:
     """Batched GPU PyTorch observation builder matching `build_obs_*_np` to `< 1e-6`."""
     device = joint_pos_active.device
@@ -217,7 +225,7 @@ def build_obs_torch(
         assert pelvis_z is not None and cmd is not None
         pids = cmd[:, 4].round().to(torch.long).clamp(0, 2)
         onehot = torch.nn.functional.one_hot(pids, num_classes=3).to(joint_pos_active.dtype)
-        return torch.cat(
+        obs = torch.cat(
             [
                 base_ang_vel_b * 0.25,
                 projected_gravity_b,
@@ -231,6 +239,10 @@ def build_obs_torch(
             ],
             dim=-1,
         )
+        if height_error:
+            error = ((pelvis_z.reshape(-1) - cmd[:, 3]) / .10).clamp(-3., 3.)
+            return torch.cat([obs, error[:, None]], dim=-1)
+        return obs
 
     if mode == "perceptive_nav":
         assert pelvis_z is not None and goal_polar_b is not None and rays_3d_norm is not None

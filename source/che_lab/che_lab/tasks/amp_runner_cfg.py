@@ -25,7 +25,14 @@ BASE_AMP_TERMS = [
 CONDITIONED_AMP_TERMS = BASE_AMP_TERMS + ["posture_onehot"]
 
 
-def _resolve_motion_files(robot_name: str, obs_mode: TaskObsMode) -> list[str]:
+def _resolve_motion_files(robot_name: str, obs_mode: TaskObsMode, *, x2_posture_control=False) -> list[str]:
+    if x2_posture_control:
+        base_dir = CHE_ROOT / "data/motions/x2_ultra_v4"
+        files = sorted(base_dir.glob("*.npz"))
+        required = {"crouch_planted_38", "crouch_planted_42", "crouch_walk_40_15", "crouch_transition_40"}
+        if len(files) != 38 or not required.issubset({p.stem for p in files}):
+            raise FileNotFoundError(f"X2 Posture v1 needs the complete 38-clip V4 bank at {base_dir}")
+        return [str(p) for p in files]
     folder = "g1" if robot_name == "g1" else "x2_ultra"
     base_dir = CHE_ROOT / "data" / "motions" / folder
     if obs_mode == "vel_3d":
@@ -40,10 +47,14 @@ def build_che_amp_runner_cfg(
     dof_mode: int = 29,
     obs_mode: TaskObsMode = "vel_3d",
     max_iterations: int = 4000,
+    *,
+    x2_posture_control: bool = False,
 ) -> AMPRunnerCfg:
     """Construct a complete `beyondAMP` `AMPRunnerCfg` tailored to the embodiment and navigation phase."""
     spec = get_embodiment_spec(robot_name, dof_mode=dof_mode)
     x2_walk = spec.robot_name == "x2" and obs_mode == "posture_5d"
+    if x2_posture_control and not (x2_walk and dof_mode == 29):
+        raise ValueError("X2 Posture v1 requires X2 29-DoF posture_5d")
     terms = CONDITIONED_AMP_TERMS if obs_mode == "posture_5d" else BASE_AMP_TERMS
     hidden = [512, 256, 128] if obs_mode in ("perceptive_nav", "universal_tracker") else [256, 256, 128]
 
@@ -78,7 +89,7 @@ def build_che_amp_runner_cfg(
         )
         amp_data = MotionDatasetCfg(
             class_type=X2MotionDataset if x2_walk else MotionDataset,
-            motion_files=_resolve_motion_files(spec.robot_name, obs_mode),
+            motion_files=_resolve_motion_files(spec.robot_name, obs_mode, x2_posture_control=x2_posture_control),
             body_names=list(spec.foot_body_names if x2_walk else spec.key_body_names),
             amp_obs_terms=X2_TERMS if x2_walk else terms,
             anchor_name=spec.pelvis_body_name,
@@ -93,5 +104,7 @@ def build_che_amp_runner_cfg(
         amp_min_normalized_std = 0.02
 
     cfg = DynamicCHEAMPRunnerCfg()
+    if x2_posture_control:
+        cfg.experiment_name = "che_x2_posture_v1_29dof"
     cfg.max_iterations = max_iterations
     return cfg

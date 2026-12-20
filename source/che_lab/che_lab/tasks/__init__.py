@@ -9,13 +9,14 @@ from .amp_runner_cfg import build_che_amp_runner_cfg
 from .direct_nav_env import CHENavigationDirectEnv, CHENavigationEnvCfg
 
 
-def _make_cfg_cls(robot: str, dof: int, mode: str, ep_len: float = 16.0):
+def _make_cfg_cls(robot: str, dof: int, mode: str, ep_len: float = 16.0, *, posture_control=False):
     @configclass
     class _EnvCfg(CHENavigationEnvCfg):
         robot_name: str = robot
         dof_mode: int = dof
         obs_mode: str = mode
         episode_length_s: float = ep_len
+        x2_posture_control: bool = posture_control
 
     return _EnvCfg
 
@@ -31,6 +32,7 @@ TASK_SPECS = [
     # AgiBot Lingxi X2 (29-DoF default & 23-DoF wrist-frozen variants)
     ("CHE-X2-AMP-Vel-v0", "x2", 29, "vel_3d", 3000),
     ("CHE-X2-AMP-Posture-v0", "x2", 29, "posture_5d", 4000),
+    ("CHE-X2-AMP-Posture-v1", "x2", 29, "posture_5d", 2500),
     ("CHE-X2-Nav-Perceptive-v0", "x2", 29, "perceptive_nav", 6000),
     ("CHE-X2-AMP-Tracker-v0", "x2", 29, "universal_tracker", 4000),
     ("CHE-X2-23DoF-Tracker-v0", "x2", 23, "universal_tracker", 4000),
@@ -40,8 +42,10 @@ TASK_SPECS = [
 TASK_REGISTRY_MAP: dict[str, tuple[type[CHENavigationEnvCfg], object]] = {}
 
 for _tid, _rob, _dof, _mode, _iters in TASK_SPECS:
-    _env_cls = _make_cfg_cls(_rob, _dof, _mode)
-    _runner_factory = (lambda r=_rob, d=_dof, m=_mode, it=_iters: build_che_amp_runner_cfg(r, d, m, it))
+    _posture_control = _tid == "CHE-X2-AMP-Posture-v1"
+    _env_cls = _make_cfg_cls(_rob, _dof, _mode, posture_control=_posture_control)
+    _runner_factory = (lambda r=_rob, d=_dof, m=_mode, it=_iters, pc=_posture_control:
+                       build_che_amp_runner_cfg(r, d, m, it, x2_posture_control=pc))
     TASK_REGISTRY_MAP[_tid] = (_env_cls, _runner_factory)
     if _tid not in gym.registry:
         gym.register(

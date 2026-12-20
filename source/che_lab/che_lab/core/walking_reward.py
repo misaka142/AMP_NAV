@@ -34,7 +34,7 @@ class WalkingReward:
         self.support[:, ids] = 0
 
     def task(self, cmd, yaw, root_pos_w, yaw_rate, arm_spread, foot_pos_w, foot_vel_w,
-             force_z, root_vz, gravity_y):
+             force_z, root_vz, gravity_y, *, posture=None):
         """X2 task reward before action/torque costs. Use ground displacement, not body rocking."""
         gait, metrics = self.step(cmd, yaw, foot_pos_w, foot_vel_w, force_z, root_vz, gravity_y)
         xy = root_pos_w[:, :2]
@@ -64,14 +64,20 @@ class WalkingReward:
         drive = progress.clamp_min(0.) * support
         gate = torch.where(moving, .05 + .95 * drive, torch.ones_like(speed))
         track = torch.where(moving, 1.45 * match * drive + .65 * progress * support, 1.4 * match)
+        height_credit = (.70 * torch.exp(-(root_pos_w[:, 2] - cmd[:, 3]).square() / .015)
+                         if posture is None else posture.credit)
         pose = (
             .40 * torch.exp(-(yaw_rate - cmd[:, 2]).square() / .25)
-            + .70 * torch.exp(-(root_pos_w[:, 2] - cmd[:, 3]).square() / .015)
+            + height_credit
             + .18 * (cmd[:, 4] == POSTURE_SIDESTEP) * torch.exp(-arm_spread / .20)
         )
         # Reward the first weight shift immediately, then require translation even for leg motion.
         leg_weight = torch.where(self.age < self.window, 1., .2 + .8 * progress.clamp(0., 1.))
         reward = track + pose * (.30 + .70 * gate) + gait - (1. - leg_weight) * gait.clamp_min(0.)
+        if posture is not None:
+            reward = reward - posture.cost
+            gate = gate * posture.style
+            metrics.update(posture.logs)
         metrics.update(along_mps=along, style_gate=gate, speed_error_mps=error.sqrt(),
                        stalled=(moving & (self.age >= self.window) & (progress < .20)).float())
         return reward, metrics

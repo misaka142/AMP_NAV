@@ -35,6 +35,7 @@ from che_lab.core.obs_builder import TaskObsMode, build_obs_torch, get_policy_ob
 from che_lab.core.perception import DEFAULT_RAY_CFG, quat_wxyz_to_yaw_torch, raycast_boxes_torch
 from che_lab.core.walking_reward import WalkingReward
 from che_lab.core.x2_amp import X2MotionDataset, foot_features
+from che_lab.core.x2_posture import SquatSchedule, posture_terms, reference_commands, waist_target
 from .robots_cfg import build_isaaclab_robot_cfg
 
 
@@ -78,11 +79,15 @@ class CHENavigationEnvCfg(DirectRLEnvCfg):
     action_rate_penalty: float = 0.01
     torque_penalty: float = 2.0e-6
     x2_reference_start_probability: float = .30
+    x2_posture_control: bool = False
 
     def __post_init__(self):
         spec = get_embodiment_spec(self.robot_name, self.dof_mode)
         self.action_space = spec.num_actions
-        p_dim = get_policy_obs_dim(spec, self.obs_mode)
+        p_dim = get_policy_obs_dim(spec, self.obs_mode, height_error=self.x2_posture_control)
+        if self.x2_posture_control:
+            if (spec.robot_name, self.dof_mode, self.obs_mode) != ("x2", 29, "posture_5d"):
+                raise ValueError("X2 posture control requires X2 29-DoF posture_5d")
         self.observation_space = p_dim
         # Critic receives policy_obs + true 3D base linear velocity + 6D obstacle clearance summary
         self.state_space = p_dim + 9
@@ -121,11 +126,16 @@ class CHENavigationDirectEnv(DirectRLEnv):
         foot_ids, _ = self.robot.find_bodies(list(self.robot_spec.foot_body_names), preserve_order=True)
         self.foot_body_ids = torch.tensor(foot_ids, dtype=torch.long, device=self.device)
         self.walking = None
+        self.squat_schedule = None
         if self.robot_spec.robot_name == "x2" and cfg.obs_mode == "posture_5d":
             # ContactSensor and Articulation have independent body orderings.
             sensor_ids, _ = self.contact_sensor.find_bodies(list(self.robot_spec.foot_body_names), preserve_order=True)
             self.foot_sensor_ids = torch.tensor(sensor_ids, dtype=torch.long, device=self.device)
             self.walking = WalkingReward(self.num_envs, self.device, self.step_dt)
+            if cfg.x2_posture_control:
+                self.squat_schedule = SquatSchedule(self.num_envs, self.device, self.step_dt)
+                self.waist_index = self.robot_spec.active_joint_names.index("waist_pitch_joint")
+                self.waist_request = torch.zeros(self.num_envs, device=self.device)
         key_ids, _ = self.robot.find_bodies(list(self.robot_spec.key_body_names), preserve_order=True)
         self.key_body_ids = torch.tensor(key_ids, dtype=torch.long, device=self.device)
 
@@ -193,6 +203,11 @@ class CHENavigationDirectEnv(DirectRLEnv):
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self.prev_actions.copy_(self.actions)
         self.actions = actions.clamp(-6.0, 6.0)
+        if self.squat_schedule is not None:
+            # X2 waist pitch has zero default. Keep the request for the overdrive cost.
+            k = self.waist_index
+            self.waist_request = self.actions[:, k] * self.active_action_scale[0, k]
+            self.actions[:, k] = waist_target(self.waist_request) / self.active_action_scale[0, k]
 
     def _apply_action(self) -> None:
         q_target = self.default_all_jpos.clone()
@@ -311,6 +326,7 @@ class CHENavigationDirectEnv(DirectRLEnv):
             rays_3d_norm=rays_norm,
             ref_root_delta_4d=ref_delta,
             ref_joint_pos_active=ref_q,
+            height_error=self.cfg.x2_posture_control,
         )
 
         min_sdf = self._compute_3d_obstacle_min_sdf().unsqueeze(-1)
@@ -350,16 +366,27 @@ class CHENavigationDirectEnv(DirectRLEnv):
             arm_spread = torch.abs(q_can[:, 16]) + torch.abs(q_can[:, 23])  # left & right shoulder_roll
             if self.walking is not None:
                 data = self.robot.data
+                foot_vel = data.body_lin_vel_w[:, self.foot_body_ids]
+                forces = self.contact_sensor.data.net_forces_w[:, self.foot_sensor_ids, 2]
+                posture = None
+                if self.squat_schedule is not None:
+                    posture = posture_terms(
+                        self.commands_5d, pelvis_z, data.projected_gravity_b,
+                        data.body_quat_w[:, self.torso_body_id], q_can[:, self.waist_index],
+                        .5 * (q_can[:, 3] + q_can[:, 9]), self.waist_request, foot_vel, forces,
+                    )
                 reward, metrics = self.walking.task(
                     self.commands_5d, quat_wxyz_to_yaw_torch(data.root_quat_w),
                     pelvis_pos, ang_v[:, 2], arm_spread,
-                    data.body_pos_w[:, self.foot_body_ids], data.body_lin_vel_w[:, self.foot_body_ids],
-                    self.contact_sensor.data.net_forces_w[:, self.foot_sensor_ids, 2],
-                    data.root_lin_vel_w[:, 2], data.projected_gravity_b[:, 1],
+                    data.body_pos_w[:, self.foot_body_ids], foot_vel, forces,
+                    data.root_lin_vel_w[:, 2], data.projected_gravity_b[:, 1], posture=posture,
                 )
                 metrics["steps_per_s"] = metrics.pop("step") / self.step_dt
                 self.extras["amp_style_weight"] = metrics["style_gate"]
                 self.extras["log"] = {f"gait/{key}": val.mean() for key, val in metrics.items()}
+                # One tick per control step, after scoring the action against its own command.
+                if self.squat_schedule is not None:
+                    self.squat_schedule.advance(self.commands_5d)
                 return reward - reg
             vel_err = torch.sum(torch.square(lin_v[:, :2] - self.commands_5d[:, :2]), dim=-1)
             yaw_err = torch.square(ang_v[:, 2] - self.commands_5d[:, 2])
@@ -470,6 +497,12 @@ class CHENavigationDirectEnv(DirectRLEnv):
             self.commands_5d[env_ids, 3] = tz
             # Only the training wrapper attaches a motion bank. Plain policy playback starts standing.
             bank = getattr(self, "motion_dataset", None)
+            if self.squat_schedule is not None:
+                self.waist_request[env_ids] = 0.
+                if isinstance(bank, X2MotionDataset):
+                    self.squat_schedule.reset(env_ids, self.commands_5d)
+                else:
+                    self.squat_schedule.cancel(env_ids)
             if self.walking is not None and isinstance(bank, X2MotionDataset):
                 selected = env_ids[torch.rand(n, device=self.device) < self.cfg.x2_reference_start_probability]
                 if selected.numel():
@@ -478,7 +511,10 @@ class CHENavigationDirectEnv(DirectRLEnv):
                     pose[:, :2] = 0.  # keep the environment origin, preserve height and heading
                     vel = torch.cat((bank.anchor_lin_vel_w[frames], bank.anchor_ang_vel_w[frames]), dim=-1)
                     self.reset_to_reference_frames(selected, pose, vel, bank.joint_pos[frames], bank.joint_vel[frames])
-                    self.commands_5d[selected] = bank.reset_commands[frames]
+                    commands = bank.reset_commands[frames]
+                    if self.squat_schedule is not None:
+                        commands = reference_commands(commands, pose[:, 2])
+                    self.commands_5d[selected] = commands
 
         elif self.cfg.obs_mode == "perceptive_nav":
             self._randomize_3d_obstacles_for_envs(env_ids, origins)
@@ -579,4 +615,7 @@ class CHENavigationDirectEnv(DirectRLEnv):
         self.episode_length_buf[env_ids] = 0
         if self.walking is not None:
             self.walking.reset(env_ids)
+        if self.squat_schedule is not None:
+            self.squat_schedule.cancel(env_ids)
+            self.waist_request[env_ids] = 0.
         self.obstacle_hit_buf[env_ids] = False
