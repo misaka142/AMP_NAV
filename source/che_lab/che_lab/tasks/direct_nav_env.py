@@ -205,10 +205,14 @@ class CHENavigationDirectEnv(DirectRLEnv):
 
         self.scene.articulations["robot"] = self.robot
         self.scene.sensors["contact_forces"] = self.contact_sensor
+        self._setup_task_sensors()
         self.scene.clone_environments(copy_from_source=False)
 
         light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.78, 0.78, 0.80))
         light_cfg.func("/World/Light", light_cfg)
+
+    def _setup_task_sensors(self) -> None:
+        """Attach additional sensors to the source robot before scene replication."""
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self.prev_actions.copy_(self.actions)

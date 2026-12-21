@@ -1,0 +1,150 @@
+"""First X2 navigation course. Keep teacher commands outside the student's input."""
+import torch
+from isaaclab import sim as sim_utils
+from isaaclab.sensors import TiledCamera, TiledCameraCfg
+from isaaclab.utils import configclass
+
+from che_lab.core.obs_builder import build_obs_torch
+from che_lab.core.perception import quat_wxyz_to_yaw_torch
+from che_lab.core.x2_nav import (
+    CAMERA, DT, GOAL_RADIUS, STATE_DIM, VISION_PERIOD, Approach, DepthStream, StopMeter, student_state,
+)
+from .direct_nav_env import CHENavigationDirectEnv, CHENavigationEnvCfg
+
+
+@configclass
+class X2NavCfg(CHENavigationEnvCfg):
+    robot_name: str = "x2"
+    dof_mode: int = 29
+    # Reuse v2 actuation, contact and AMP layout. The public policy layout is overridden below.
+    obs_mode: str = "posture_5d"
+    x2_posture_control: bool = True
+    x2_alignment: bool = True
+    x2_reference_start_probability: float = 0.
+    rerender_on_reset: bool = True
+    depth_delay: int = 1
+    depth_dropout: float = .03
+    depth_holes: float = .015
+    brake_at: float = .62
+    head_camera: TiledCameraCfg = TiledCameraCfg(
+        prim_path="/World/envs/env_.*/Robot/head_pitch_link/DepthCamera",
+        offset=TiledCameraCfg.OffsetCfg(pos=CAMERA.position, rot=CAMERA.rotation, convention="world"),
+        width=CAMERA.width, height=CAMERA.height, data_types=["distance_to_image_plane"],
+        update_period=0.,
+        spawn=sim_utils.PinholeCameraCfg(focal_length=CAMERA.fx, horizontal_aperture=float(CAMERA.width),
+                                         clipping_range=(.01, CAMERA.far)),
+    )
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.observation_space = STATE_DIM
+        self.state_space = 0
+        self.scene.num_envs = 64
+        self.scene.env_spacing = 16.
+        self.sim.render_interval = self.decimation * VISION_PERIOD
+
+
+class X2NavEnv(CHENavigationDirectEnv):
+    def _setup_task_sensors(self):
+        self.camera = TiledCamera(self.cfg.head_camera)
+        self.scene.sensors["head_depth"] = self.camera
+
+    def __init__(self, cfg, **kwargs):
+        super().__init__(cfg, **kwargs)
+        if abs(self.step_dt - DT) > 1e-6:
+            raise ValueError("X2 navigation requires 50 Hz control")
+        self.stream = DepthStream(self.num_envs, self.device, cfg.depth_delay, cfg.depth_dropout, cfg.depth_holes)
+        self.stop = StopMeter(self.num_envs, self.device)
+        self.approach = Approach(self.num_envs, self.device, cfg.brake_at)
+        self.previous_pose = torch.zeros(self.num_envs, 3, device=self.device)
+        self.last_yaw = torch.zeros(self.num_envs, device=self.device)
+        self._observed_tick = -1
+
+    def _reset_idx(self, env_ids):
+        if env_ids is None:
+            env_ids = self.robot._ALL_INDICES
+        super()._reset_idx(env_ids)
+        self.squat_schedule.cancel(env_ids)
+        self.stream.reset(env_ids)
+        self.stop.reset(env_ids)
+        self.approach.reset(env_ids)
+        self.commands_5d[env_ids] = self.approach.commands()[env_ids]
+        self.previous_pose[env_ids, :2] = self.scene.env_origins[env_ids, :2]
+        self.previous_pose[env_ids, 2] = 0.
+        self.last_yaw[env_ids] = 0.
+        self.goal_xy_w[env_ids] = self.scene.env_origins[env_ids, :2]
+        self.goal_xy_w[env_ids, 0] += 3.
+        self.prev_goal_dist[env_ids] = 3.
+        self._observed_tick = -1
+
+    def teacher_observation(self):
+        d = self.robot.data
+        return build_obs_torch(
+            self.robot_spec, "posture_5d", d.root_ang_vel_b, d.projected_gravity_b,
+            d.joint_pos[:, self.active_joint_ids], d.joint_vel[:, self.active_joint_ids],
+            self.actions, pelvis_z=d.root_pos_w[:, 2], cmd=self._effective_commands(),
+            height_error=True, heading_error=self.command_state.error,
+        ).clamp(-500, 500)
+
+    def _get_observations(self):
+        tick = self.common_step_counter
+        if tick == self._observed_tick:
+            return self._nav_obs
+        d = self.robot.data
+        capture = None
+        if tick % VISION_PERIOD == 0:
+            capture = self.camera.data.output["distance_to_image_plane"].squeeze(-1)
+        old_stamp = self.stream.stamp.clone()
+        age = self.stream.update(tick, capture)
+        pose = torch.cat((d.root_pos_w[:, :2], quat_wxyz_to_yaw_torch(d.root_quat_w)[:, None]), 1)
+        ids = self.active_joint_ids
+        state = student_state(d.root_ang_vel_b, d.projected_gravity_b, d.root_pos_w[:, 2],
+                              d.joint_pos[:, ids] - self.default_all_jpos[:, ids],
+                              d.joint_vel[:, ids], self.actions, self.goal_xy_w, pose, self.previous_pose, age)
+        self.previous_pose = torch.where((self.stream.stamp > old_stamp)[:, None], pose, self.previous_pose)
+        # Never label a student's squat or side-step from the teacher planner.
+        cmd = torch.zeros_like(self.commands_5d)
+        vx, vy = d.root_lin_vel_b[:, :2].unbind(1)
+        side = (vy.abs() > .12) & (vy.abs() > vx.abs())
+        cmd[:, 4] = torch.where(d.root_pos_w[:, 2] <= .52, 1., 2. * side.float())
+        self._nav_obs = dict(policy=state, amp=self._get_amp_obs(cmd),
+                             depth=self.stream.image, stamp=self.stream.stamp.clone())
+        self._observed_tick = tick
+        return self._nav_obs
+
+    def _get_dones(self):
+        d = self.robot.data
+        fallen, _ = super()._get_dones()
+        distance = (self.goal_xy_w - d.root_pos_w[:, :2]).norm(dim=1)
+        yaw = quat_wxyz_to_yaw_torch(d.root_quat_w)
+        delta = yaw - self.last_yaw
+        self.last_yaw.copy_(yaw)
+        rate = torch.atan2(delta.sin(), delta.cos()) / self.step_dt
+        upright = (d.projected_gravity_b[:, 2] < -.95) & (d.root_pos_w[:, 2] >= .58)
+        timeout = self.episode_length_buf >= self.max_episode_length
+        self.stopped, self.success = self.stop.update(distance, d.root_lin_vel_w[:, :2], rate, upright,
+                                                       fallen | timeout)
+        self.fallen, self.distance = fallen, distance
+        return fallen | self.success, timeout
+
+    def _get_rewards(self):
+        d = self.robot.data
+        progress = (self.prev_goal_dist - self.distance) / self.step_dt
+        self.prev_goal_dist.copy_(self.distance)
+        self.command_state.advance(self._effective_commands(), self.last_yaw)
+        self.approach.advance(self.distance)
+        self.commands_5d.copy_(self.approach.commands())
+        support = self.contact_sensor.data.net_forces_w[:, self.foot_sensor_ids, 2] > 10.
+        foot_speed = d.body_lin_vel_w[:, self.foot_body_ids, :2].norm(dim=-1)
+        slip = (foot_speed * support).sum(1) / support.sum(1).clamp_min(1)
+        speed = d.root_lin_vel_w[:, :2].norm(dim=1)
+        smooth = (self.actions - self.prev_actions).square().mean(1)
+        waist_limit = (self.actions[:, 12:15] * self.active_action_scale[:, 12:15]).abs()
+        at_limit = ((waist_limit[:, 0] >= .349) | (waist_limit[:, 1] >= .239) | (waist_limit[:, 2] >= .313))
+        reward = (2. * progress + self.stopped.float() - .3 * slip - .02 * smooth
+                  - .4 * (self.distance <= GOAL_RADIUS) * speed - .05 * at_limit
+                  - 5. * self.fallen + 10. * self.success)
+        self.extras["nav"] = dict(success=self.success, fallen=self.fallen, distance=self.distance,
+                                  held=self.stop.held.clone(), speed=speed, slip=slip,
+                                  contacts=support.sum(1), waist_limit=at_limit)
+        return reward

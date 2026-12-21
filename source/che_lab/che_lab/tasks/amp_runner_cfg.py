@@ -115,3 +115,19 @@ def build_che_amp_runner_cfg(
         cfg.experiment_name = "che_x2_posture_v1_29dof"
     cfg.max_iterations = max_iterations
     return cfg
+
+
+def build_nav_runner_cfg():
+    cfg = build_che_amp_runner_cfg("x2", 29, "posture_5d", 2, x2_posture_control=True, x2_alignment=True)
+    cfg.experiment_name = "che_x2_nav_gtrxl_v0"
+    cfg.num_steps_per_env = 50
+    cfg.empirical_normalization = False
+    cfg.algorithm.learning_rate = 3.e-4
+    cfg.algorithm.num_learning_epochs = 2
+    cfg.algorithm.schedule = "fixed"
+    cfg.algorithm.use_clipped_value_loss = False
+    cfg.algorithm.class_name = "NavPPO"
+    cfg.policy.class_name = "NavGTrXL"
+    cfg.policy.init_noise_std = 0.082085
+    cfg.policy.noise_std_type = "log"
+    return cfg

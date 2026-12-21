@@ -5,8 +5,10 @@ from __future__ import annotations
 import gymnasium as gym
 from isaaclab.utils import configclass
 
-from .amp_runner_cfg import build_che_amp_runner_cfg
+from che_lab.core.x2_nav import TASK as NAV_TASK
+from .amp_runner_cfg import build_che_amp_runner_cfg, build_nav_runner_cfg
 from .direct_nav_env import CHENavigationDirectEnv, CHENavigationEnvCfg
+from .x2_nav_env import X2NavCfg
 
 
 def _make_cfg_cls(robot: str, dof: int, mode: str, ep_len: float = 16.0, *,
@@ -43,6 +45,11 @@ TASK_SPECS = [
 ]
 
 TASK_REGISTRY_MAP: dict[str, tuple[type[CHENavigationEnvCfg], object]] = {}
+
+TASK_REGISTRY_MAP[NAV_TASK] = (X2NavCfg, build_nav_runner_cfg)
+if NAV_TASK not in gym.registry:
+    gym.register(id=NAV_TASK, entry_point="che_lab.tasks.x2_nav_env:X2NavEnv",
+                 disable_env_checker=True, kwargs={"env_cfg_entry_point": X2NavCfg})
 
 for _tid, _rob, _dof, _mode, _iters in TASK_SPECS:
     _alignment = _tid == "CHE-X2-AMP-Posture-v2"

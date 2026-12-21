@@ -25,7 +25,11 @@ from isaaclab.app import AppLauncher  # noqa: E402
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train CHE Humanoid Multi-Posture AMP / Perceptive Navigation Policy.")
     parser.add_argument("--task", type=str, default="CHE-G1-AMP-Vel-v0", help="Registered CHE Gym task ID.")
-    parser.add_argument("--num_envs", type=int, default=4096, help="Number of parallel IsaacLab environments.")
+    parser.add_argument("--num_envs", type=int, help="Parallel environments (64 for head depth, otherwise 4096).")
+    parser.add_argument("--nav_stage", choices=("bc", "ppo", "eval"), default="bc")
+    parser.add_argument("--teacher_ckpt", help="Pinned X2 Posture-v2 2500 checkpoint")
+    parser.add_argument("--nav_video", action="store_true", help="Record environment zero at 10 Hz")
+    parser.add_argument("--brake_at", type=float, default=.62, help="Teacher braking distance in meters")
     parser.add_argument("--max_iterations", type=int, default=None, help="Override max PPO+AMP training iterations.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument("--log_root", type=str, default=str(CHE_ROOT / "outputs" / "logs"), help="Output directory.")
@@ -38,6 +42,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_arg_parser()
     args_cli = parser.parse_args()
+    navigation = args_cli.task == "CHE-X2-Nav-GTrXL-v0"
+    if navigation and not args_cli.enable_cameras:
+        parser.error("X2 GTrXL requires --enable_cameras")
+    if args_cli.num_envs is None:
+        args_cli.num_envs = 64 if navigation else 4096
+    if args_cli.num_envs < 1:
+        parser.error("--num_envs must be positive")
 
     app_launcher = AppLauncher(args_cli)
     simulation_app = app_launcher.app
@@ -72,6 +83,26 @@ def main() -> None:
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     log_dir = os.path.join(args_cli.log_root, agent_cfg.experiment_name, timestamp)
     os.makedirs(log_dir, exist_ok=True)
+
+    if navigation:
+        from rsl_rl_amp.runners.nav_runner import run_navigation
+        env_cfg.brake_at = args_cli.brake_at
+        if args_cli.nav_video:
+            env_cfg.viewer.origin_type = "env"
+            env_cfg.viewer.env_index = 0
+            env_cfg.viewer.eye = (1.5, -4., 1.45)
+            env_cfg.viewer.lookat = (1.5, 0., .65)
+            env_cfg.viewer.resolution = (960, 544)
+        env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.nav_video else None)
+        try:
+            dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
+            dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+            print(f"[nav] {log_dir}", flush=True)
+            run_navigation(env.unwrapped, agent_cfg, args_cli, log_dir)
+        finally:
+            env.close()
+            simulation_app.close()
+        return
 
     env = gym.make(args_cli.task, cfg=env_cfg)
     wrapped_env = AMPEnvWrapper(env, clip_actions=6.0, motion_dataset=agent_cfg.amp_data)
