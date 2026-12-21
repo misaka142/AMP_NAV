@@ -50,6 +50,11 @@ def test_policy_depth_memory_reset_replay_and_reload():
     saved = {"model": model.state_dict()}
     reloaded = navigation_model(saved)
     reloaded.load_state_dict(saved["model"])
+    assert float(reloaded.right_margin) == pytest.approx(.42)
+    old = {"model": {k: v for k, v in saved["model"].items() if k != "right_margin"}}
+    previous = navigation_model(old)
+    previous.load_state_dict(old["model"])
+    assert float(previous.right_margin) == 0.
     obs = torch.zeros(3, 103)
     obs[:, 94:96] = torch.tensor([4.2, 1.])
     raw = torch.full((3, 40, 64), 5.)

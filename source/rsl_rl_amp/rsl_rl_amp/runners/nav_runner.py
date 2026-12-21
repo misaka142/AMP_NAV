@@ -92,6 +92,12 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
                             bypass=int(sides[length-1, i]) if sides is not None else 0,
                             min_link_origin_gap_m=float(episode[:, 10].min()) if px else "")
     write_csv(output / f"{name}_episodes.csv", rows)
+    if not teaching:
+        # Preserve one unpadded closed-loop stream for independent ONNX parity checks.
+        length = rows[0]["steps"]
+        torch.save(dict(states=seq.state[:length, 0].cpu().clone(), stamps=seq.stamp[:length, 0].cpu().clone(),
+                        images={t: frame[0].cpu().clone() for t, frame in seq.frames.items() if t < length},
+                        actions=actions[:length, 0].cpu().clone()), output / "student_trace.pt")
     print(f"[{name}] successes={sum(r['status']=='success' for r in rows)}/{n} "
           f"accepted={sum(r['accepted'] for r in rows)} example={rows[0]}", flush=True)
     if video and frames:

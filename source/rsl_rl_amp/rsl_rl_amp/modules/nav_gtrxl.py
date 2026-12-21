@@ -190,9 +190,11 @@ class WalkStopStudent(NavGTrXL):
 class CourseStudent(WalkStopStudent):
     """Upright curriculum. Geometric visual steering prior plus a trainable GTrXL residual."""
 
-    def __init__(self):
+    def __init__(self, wide_right=True):
         super().__init__()
         self.register_buffer("steering", torch.zeros(256, 2))
+        # Older checkpoints use equal margins. Keep them reproducible.
+        self.register_buffer("right_margin", torch.tensor(.42 if wide_right else 0.), persistent=wide_right)
         ankles = torch.zeros(29)
         ankles[[4, 10]] = 1. / .25  # X2 active action scale
         self.register_buffer("ankles", ankles)
@@ -236,7 +238,7 @@ class CourseStudent(WalkStopStudent):
         # blend back towards the actual goal over 0.6 m of odometry.
         bypass = side * ((front - offset + .90) / .60).clamp(0., 1.)
         forward = front - (offset - .85).clamp_min(0.) * bypass.abs()
-        cross = sn * dx + cs * dy + .90 * bypass
+        cross = sn * dx + cs * dy + .90 * bypass + self.right_margin * bypass.clamp_max(0.)
         x, y = cs * forward + sn * cross, cs * cross - sn * forward
         gate = ((x - .30) / .60).clamp(0., 1.)
         turn = (y / x.clamp_min(.8)).clamp(-.48, .48) * gate
@@ -252,7 +254,7 @@ class CourseStudent(WalkStopStudent):
 
 def navigation_model(saved=None):
     if saved is not None and "steering" in saved["model"]:
-        return CourseStudent()
+        return CourseStudent(wide_right="right_margin" in saved["model"])
     if saved is not None and "centers" not in saved["model"]:
         return NavGTrXL()
     return WalkStopStudent()

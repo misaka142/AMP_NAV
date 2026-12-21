@@ -1,9 +1,10 @@
-"""500 Hz flat-course physics check for Posture-v2 teacher or a distilled X2 navigation student."""
+"""500 Hz X2 closed-loop evaluation on reproducible walking, steering and pillar courses."""
 import argparse
 import csv
 import json
 from pathlib import Path
 import sys
+from time import perf_counter
 
 import mujoco
 import numpy as np
@@ -14,12 +15,15 @@ for pkg in ("che_lab", "beyondAMP", "rsl_rl_amp"):
     sys.path.insert(0, str(ROOT / "source" / pkg))
 
 from che_lab.core.embodiment import get_embodiment_spec
-from che_lab.core.mjcf_builder import build_arena_mjcf, get_mujoco_joint_bindings
+from che_lab.core.mjcf_builder import (
+    NavigationScenario, ObstacleBox, build_arena_mjcf, get_mujoco_joint_bindings, reset_robot_in_mujoco,
+)
 from che_lab.core.nav_teacher import load_teacher
 from che_lab.core.obs_builder import build_obs_posture_5d_np, projected_gravity_from_quat_np
 from che_lab.core.perception import quat_wxyz_to_yaw_np
 from che_lab.core.x2_nav import (
-    CAMERA, DT, VISION_PERIOD, Approach, DepthStream, StopMeter, applied_action, student_state, with_course_heading,
+    CAMERA, DT, POST_SIZE, VISION_PERIOD, Approach, DepthStream, StopMeter, applied_action,
+    course_layout, student_state, with_course_heading,
 )
 from rsl_rl_amp.modules.nav_gtrxl import navigation_model
 
@@ -49,10 +53,23 @@ def batch(x):
 
 
 @torch.no_grad()
-def run(output, student=None, brake_at=.62, contact_time=None):
+def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0., 0., 0., 0.),
+        noise=False, seed=0, blind=False):
     torch.set_num_threads(1)
+    torch.manual_seed(seed)
     spec = get_embodiment_spec("x2", 29)
-    model, data, scenario = build_arena_mjcf("x2", "empty", sim_dt=.002)
+    gx, gy, start_yaw, px, py = map(float, layout)
+    boxes = ()
+    if px:
+        boxes = (ObstacleBox("post", (px, py, .81), tuple(s / 2 for s in POST_SIZE)),)
+    scenario = NavigationScenario("pillar" if boxes else "empty", (0., 0.), (gx, gy), boxes)
+    model, data, scenario = build_arena_mjcf("x2", scenario, sim_dt=.002)
+    reset_robot_in_mujoco(model, data, spec, yaw=start_yaw)
+    post_id = model.geom("obs_post").id if boxes else None
+    if boxes:
+        # Use the same rounded coordinates as the compiled collision and ray geometry.
+        post_xy = model.geom_pos[post_id, :2]
+        body_ids = np.where(model.body_rootid == model.body("pelvis").id)[0]
     if contact_time is not None:
         if not np.isfinite(contact_time) or contact_time < 2 * model.opt.timestep:
             raise ValueError("Contact time must span at least two simulation steps")
@@ -67,15 +84,18 @@ def run(output, student=None, brake_at=.62, contact_time=None):
         memory = net.initial(1)
     else:
         teacher, _ = load_teacher()
-    previous = torch.zeros(1, 3)
+    previous = batch([0., 0., start_yaw])
     last = torch.zeros(1, 29)
     plan = Approach(1, "cpu", brake_at)
-    stream = DepthStream(1, "cpu", dropout=0., holes=0.)
+    stream = DepthStream(1, "cpu") if noise else DepthStream(1, "cpu", dropout=0., holes=0.)
     meter = StopMeter(1, "cpu")
     goal = batch(scenario.goal_xy)
     output.mkdir(parents=True, exist_ok=True)
     rows, images, poses = [], [], []
     status = "timeout"
+    collision = False
+    inference_ms = []
+    gap = float("inf")
     for t in range(800):
         xy = data.qpos[:2]
         yaw = quat_wxyz_to_yaw_np(data.qpos[3:7])
@@ -86,20 +106,24 @@ def run(output, student=None, brake_at=.62, contact_time=None):
             images.append(capture.numpy()[0])
             poses.append(data.qpos.copy())
         stamp = stream.stamp.clone()
+        if blind and capture is not None:
+            capture = torch.zeros_like(capture)
         age = stream.update(t, capture)
         obs = student_state(batch(data.qvel[3:6]), batch(gravity), batch(data.qpos[2]),
                             batch(data.qpos[q] - spec.default_active_pos), batch(data.qvel[v]),
                             last, goal, pose, previous, age)
         if stream.stamp.item() > stamp.item():
             previous = pose
+        start = perf_counter()
         if student:
             image = stream.image if stream.stamp.item() > stamp.item() else None
-            raw, _, memory = net(with_course_heading(obs, pose[:, 2]), image, stream.stamp, memory)
+            raw, _, memory = net(with_course_heading(obs, pose[:, 2] - start_yaw), image, stream.stamp, memory)
         else:
             x = build_obs_posture_5d_np(spec, data.qvel[3:6], gravity, data.qpos[2],
                                         plan.commands()[0].numpy(), data.qpos[q], data.qvel[v],
                                         last[0].numpy(), height_error=True, heading_error=yaw)
             raw = teacher(batch(x).clamp(-500, 500))
+        inference_ms.append((perf_counter() - start) * 1000)
         last = applied_action(raw, batch(spec.active_action_scale))
         target = spec.default_active_pos + spec.active_action_scale * last[0].numpy()
         for _ in range(10):
@@ -107,7 +131,13 @@ def run(output, student=None, brake_at=.62, contact_time=None):
             data.ctrl[motors] = np.clip(torque, -spec.effort_limit_29, spec.effort_limit_29)
             data.ctrl[hm] = np.clip(-25 * data.qpos[hq] - 2 * data.qvel[hv], -2.6, 2.6)
             mujoco.mj_step(model, data)
+            if boxes and np.any(data.contact.geom == post_id):
+                collision = True
+                break
         mujoco.mj_forward(model, data)
+        if boxes:
+            delta = np.abs(data.xpos[body_ids, :2] - post_xy) - model.geom_size[post_id, :2]
+            gap = min(gap, float(np.linalg.norm(delta.clip(min=0), axis=1).min()))
         distance = (goal - batch(data.qpos[:2])).norm(dim=1)
         plan.advance(distance)
         dyaw = quat_wxyz_to_yaw_np(data.qpos[3:7]) - yaw
@@ -116,12 +146,14 @@ def run(output, student=None, brake_at=.62, contact_time=None):
         fallen = (gz > -.35 or data.qpos[2] < .28)
         upright = gz < -.95 and data.qpos[2] >= .58
         _, success = meter.update(distance, batch(data.qvel[:2]), batch(rate), torch.tensor([bool(upright)]),
-                                  torch.tensor([bool(fallen) or t == 799]))
+                                  torch.tensor([bool(fallen) or collision or t == 799]))
         rows.append(dict(tick=t, depth_tick=int(stream.stamp), valid=float(stream.image[:, 1].mean()),
                          x=data.qpos[0], y=data.qpos[1], height=data.qpos[2], distance=float(distance),
-                         speed=np.linalg.norm(data.qvel[:2]), yaw_rate=rate, held=int(meter.held)))
-        if fallen or success.item():
-            status = "fall" if fallen else "success"
+                         speed=np.linalg.norm(data.qvel[:2]), yaw_rate=rate, held=int(meter.held),
+                         bypass=int(memory.landmark[0, 0]) if student else 0, collision=collision,
+                         tilt_x=gravity[0], ankle_pitch_l=target[4], ankle_pitch_r=target[10]))
+        if collision or fallen or success.item():
+            status = "collision" if collision else "fall" if fallen else "success"
             break
     with (output / "episode.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0])
@@ -130,11 +162,14 @@ def run(output, student=None, brake_at=.62, contact_time=None):
     np.savez_compressed(output / "depth.npz", depth_m=np.stack(images), qpos=np.stack(poses),
                         period=VISION_PERIOD)
     summary = dict(status=status, controller=str(student or "Posture-v2/2500"), brake_at=brake_at,
+                   goal_x=gx, goal_y=gy, start_yaw=start_yaw, post_x=px, post_y=py,
+                   seed=seed, noise=noise, blind=blind, bypass=rows[-1]["bypass"],
+                   min_link_origin_gap_m=gap if boxes else None, inference_p95_ms=float(np.percentile(inference_ms, 95)),
                    contact_time_override=contact_time, simulation_dt=model.opt.timestep,
-                   duration_s=len(rows) * DT, min_error_m=min(r["distance"] for r in rows),
+                   duration_s=round(data.time, 5), min_error_m=min(r["distance"] for r in rows),
                    final_error_m=rows[-1]["distance"], held_s=rows[-1]["held"] * DT)
     (output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(summary)
+    print(summary, flush=True)
     return status
 
 
@@ -142,7 +177,28 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--student", type=Path, help="Nav student .pt, otherwise run the pinned teacher")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--course", choices=("straight", "turn", "pillar"), default="straight")
+    parser.add_argument("--trials", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--noise", action="store_true", help="Same depth holes and dropout as training")
+    parser.add_argument("--blind", action="store_true", help="Control group with no usable depth")
     parser.add_argument("--brake_at", type=float, default=.62)
     parser.add_argument("--contact_time", type=float, help="Override positive MuJoCo solref time constant (s)")
     args = parser.parse_args()
-    sys.exit(0 if run(args.output, args.student, args.brake_at, args.contact_time) == "success" else 1)
+    if args.trials < 1 or args.seed < 0:
+        parser.error("Use at least one trial and a nonnegative seed")
+    if not args.student and args.course != "straight":
+        parser.error("The frozen teacher only supports a straight approach here")
+    results = []
+    for i, layout in enumerate(course_layout(args.course, args.trials, args.seed)):
+        folder = args.output if args.trials == 1 else args.output / f"trial_{i:03d}"
+        run(folder, args.student, args.brake_at, args.contact_time, layout=layout,
+            noise=args.noise, blind=args.blind, seed=args.seed + i)
+        results.append(dict(trial=i, **json.loads((folder / "summary.json").read_text(encoding="utf-8"))))
+        with (args.output / "episodes.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=results[0])
+            writer.writeheader()
+            writer.writerows(results)
+    count = sum(r["status"] == "success" for r in results)
+    print(f"{args.course}: {count}/{len(results)} successes")
+    sys.exit(0 if count == len(results) else 1)
