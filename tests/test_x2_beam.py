@@ -69,3 +69,27 @@ def test_no_oracle_and_per_environment_beam_memory():
     reload = navigation_model(saved)
     reload.load_state_dict(saved["model"])
     torch.testing.assert_close(out, reload(state, None, stamp, m)[0])
+
+
+def test_real_beam_depth_and_head_contact():
+    """Stock X2 geometry with the task-specific guard. No policy or goal is used."""
+    mj = pytest.importorskip("mujoco")
+    if not (ROOT / "descriptions/robots/x2_ultra/x2_ultra.xml").is_file():
+        pytest.skip("Local X2 meshes are required")
+    sys.path.insert(0, str(ROOT))
+    from scripts.sim2sim.run_x2_nav import head_depth
+    from che_lab.core.mjcf_builder import NavigationScenario, ObstacleBox, build_arena_mjcf
+    from che_lab.core.x2_beam import BEAM_SIZE, LOOK_UP
+    box = ObstacleBox("beam", (1.7, 0., 1.16 + BEAM_SIZE[2] / 2), tuple(s / 2 for s in BEAM_SIZE))
+    scene = NavigationScenario("beam", (0., 0.), (3.65, 0.), (box,))
+    model, data, _ = build_arena_mjcf("x2", scene, head_guard_radius=HEAD_RADIUS)
+    assert not beam_view(depth_channels(head_depth(model, data)))[0].item()
+    data.joint("head_pitch_joint").qpos[0] = LOOK_UP
+    mj.mj_forward(model, data)
+    seen, distance = beam_view(depth_channels(head_depth(model, data)))
+    assert seen.item() and abs(distance.item() - 1.7) < .05
+    pair = {model.geom("obs_beam").id, model.geom("nav_head_guard").id}
+    assert not any(set(c.geom) == pair for c in data.contact)
+    data.qpos[0] = 1.50
+    mj.mj_forward(model, data)
+    assert any(set(c.geom) == pair for c in data.contact)
