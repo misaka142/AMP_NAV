@@ -34,7 +34,7 @@ class WalkingReward:
         self.support[:, ids] = 0
 
     def task(self, cmd, yaw, root_pos_w, yaw_rate, arm_spread, foot_pos_w, foot_vel_w,
-             force_z, root_vz, gravity_y, *, posture=None):
+             force_z, root_vz, gravity_y, *, posture=None, progress_yaw=None):
         """X2 task reward before action/torque costs. Use ground displacement, not body rocking."""
         gait, metrics = self.step(cmd, yaw, foot_pos_w, foot_vel_w, force_z, root_vz, gravity_y)
         xy = root_pos_w[:, :2]
@@ -50,7 +50,9 @@ class WalkingReward:
         self.age.add_(1).clamp_max_(self.window)
         single = (self.support.mean(0) / .45).clamp_max(1.)
 
-        c, s = yaw.cos(), yaw.sin()
+        # Keep step width body-relative, but a spinning pelvis must not rotate the goal.
+        heading = yaw if progress_yaw is None else progress_yaw
+        c, s = heading.cos(), heading.sin()
         vx, vy = velocity.unbind(-1)
         local = torch.stack((c * vx + s * vy, c * vy - s * vx), -1)
         speed = cmd[:, :2].norm(dim=1)

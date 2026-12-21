@@ -22,13 +22,14 @@ from .perception import DEFAULT_RAY_CFG
 TaskObsMode = Literal["vel_3d", "posture_5d", "perceptive_nav", "universal_tracker"]
 
 
-def get_policy_obs_dim(spec: EmbodimentSpec, mode: TaskObsMode, *, height_error: bool = False) -> int:
+def get_policy_obs_dim(spec: EmbodimentSpec, mode: TaskObsMode, *, height_error: bool = False,
+                       heading_error: bool = False) -> int:
     """Return exact policy observation dimension for a given embodiment & task mode."""
     D = spec.num_actions
     if mode == "vel_3d":
         return 9 + 3 * D
     if mode == "posture_5d":
-        return 14 + 3 * D + int(height_error)
+        return 14 + 3 * D + int(height_error) + 2 * int(heading_error)
     if mode == "perceptive_nav":
         return 10 + 3 * D + DEFAULT_RAY_CFG.num_rays
     if mode == "universal_tracker":
@@ -96,8 +97,9 @@ def build_obs_posture_5d_np(
     last_action: np.ndarray,
     *,
     height_error: bool = False,
+    heading_error: float | None = None,
 ) -> np.ndarray:
-    """Posture v1 appends signed height error, scaled in units of 10 cm."""
+    """v1 appends height error in 10 cm units. v2 adds actual minus desired yaw (rad)."""
     q_rel = joint_pos_active - spec.default_active_pos
     posture_id = int(round(float(cmd_5d[4])))
     onehot = np.zeros(3, dtype=np.float32)
@@ -118,7 +120,10 @@ def build_obs_posture_5d_np(
     ).astype(np.float32)
     if height_error:
         error = np.clip((pelvis_z - cmd_5d[3]) / .10, -3., 3.)
-        return np.concatenate([obs, np.array([error], dtype=np.float32)])
+        obs = np.concatenate([obs, np.array([error], dtype=np.float32)])
+    if heading_error is not None:
+        delta = np.array([math.sin(heading_error), math.cos(heading_error) - 1.], dtype=np.float32)
+        obs = np.concatenate([obs, delta])
     return obs
 
 
@@ -205,6 +210,7 @@ def build_obs_torch(
     default_active_pos: torch.Tensor | None = None,
     *,
     height_error: bool = False,
+    heading_error: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Batched GPU PyTorch observation builder matching `build_obs_*_np` to `< 1e-6`."""
     device = joint_pos_active.device
@@ -241,7 +247,10 @@ def build_obs_torch(
         )
         if height_error:
             error = ((pelvis_z.reshape(-1) - cmd[:, 3]) / .10).clamp(-3., 3.)
-            return torch.cat([obs, error[:, None]], dim=-1)
+            obs = torch.cat([obs, error[:, None]], dim=-1)
+        if heading_error is not None:
+            delta = torch.stack([heading_error.sin(), heading_error.cos() - 1.], dim=-1)
+            obs = torch.cat([obs, delta], dim=-1)
         return obs
 
     if mode == "perceptive_nav":
