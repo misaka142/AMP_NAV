@@ -29,6 +29,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--nav_stage", choices=("bc", "ppo", "eval"), default="bc")
     parser.add_argument("--nav_course", choices=("straight", "turn", "pillar"), default="straight")
     parser.add_argument("--nav_blind", action="store_true", help="Eval only: mask depth to test visual dependence")
+    parser.add_argument("--nav_early_return", action="store_true",
+                        help="Eval only: package the earlier post-exit steering profile as course.pt")
     parser.add_argument("--teacher_ckpt", help="Pinned X2 Posture-v2 2500 checkpoint")
     parser.add_argument("--nav_video", action="store_true", help="Record environment zero at 10 Hz")
     parser.add_argument("--brake_at", type=float, default=.62, help="Teacher braking distance in meters")
@@ -51,6 +53,8 @@ def main() -> None:
         parser.error("Distill the straight course first, then use PPO for steering")
     if args_cli.nav_blind and (not navigation or args_cli.nav_stage != "eval"):
         parser.error("Use --nav_blind only in navigation evaluation")
+    if args_cli.nav_early_return and (not navigation or args_cli.nav_stage != "eval"):
+        parser.error("Select the post-exit steering profile during navigation evaluation")
     if args_cli.num_envs is None:
         args_cli.num_envs = 64 if navigation else 4096
     if args_cli.num_envs < 1:

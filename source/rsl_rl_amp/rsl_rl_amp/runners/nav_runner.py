@@ -148,6 +148,12 @@ def run_navigation(env, cfg, args, directory):
         saved = torch.load(args.resume_ckpt, map_location=env.device, weights_only=True)
         if saved["meta"]["task"] != TASK:
             raise ValueError("Expected a navigation student checkpoint")
+        if saved["meta"].get("inference_only") and stage != "eval":
+            raise ValueError("Use the original training checkpoint for resume")
+        if args.nav_early_return:
+            if "right_margin" not in saved["model"]:
+                raise ValueError("Expected the wide-margin CourseStudent")
+            saved["model"]["return_window"] = torch.tensor([.67, .72], device=env.device)
     model = navigation_model(saved).to(env.device)
     if saved:
         model.load_state_dict(saved["model"])
@@ -160,6 +166,13 @@ def run_navigation(env, cfg, args, directory):
             model = CourseStudent.transfer(model, teacher)
             meta.update(source_iteration=saved["iteration"], source_stage=saved["meta"]["stage"])
     meta.update(model_type=type(model).__name__, state_dim=env.cfg.observation_space)
+    if isinstance(model, CourseStudent):
+        meta.update(return_window=model.return_window.tolist())
+    if args.nav_early_return:
+        from hashlib import sha256
+        source = sha256(Path(args.resume_ckpt).read_bytes()).hexdigest()
+        meta.update(source_sha256=source, inference_only=True, source_iteration=saved["iteration"])
+        torch.save(dict(meta=meta, iteration=saved["iteration"], model=model.state_dict()), out / "course.pt")
     (out / "navigation.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     if stage == "eval":
         return episodes(env, out, model=model.eval(), video=args.nav_video)

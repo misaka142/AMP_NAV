@@ -64,7 +64,7 @@ class GatedLayer(nn.Module):
         # distance at the beginning of a rollout and after the cache fills up.
         seq = self.norm(torch.cat((past, x[:, None]), 1))
         q = self.query(seq[:, -1]).reshape(-1, self.heads, 1, self.dim)
-        k, v = self.kv(seq).reshape(len(x), -1, 2, self.heads, self.dim).unbind(2)
+        k, v = self.kv(seq).reshape(x.shape[0], -1, 2, self.heads, self.dim).unbind(2)
         scores = (q * (k.transpose(1, 2) + self.relative)).sum(-1) * (self.dim ** -.5)
         weights = torch.softmax(scores.masked_fill(~valid[:, None, :], -1e9), -1)
         y = (weights.unsqueeze(-1) * v.transpose(1, 2)).sum(2).flatten(1)
@@ -190,11 +190,13 @@ class WalkStopStudent(NavGTrXL):
 class CourseStudent(WalkStopStudent):
     """Upright curriculum. Geometric visual steering prior plus a trainable GTrXL residual."""
 
-    def __init__(self, wide_right=True):
+    def __init__(self, wide_right=True, early_return=False):
         super().__init__()
         self.register_buffer("steering", torch.zeros(256, 2))
         # Older checkpoints use equal margins. Keep them reproducible.
         self.register_buffer("right_margin", torch.tensor(.42 if wide_right else 0.), persistent=wide_right)
+        self.register_buffer("return_window", torch.tensor([.67, .72] if early_return else [.90, .60]),
+                             persistent=early_return)
         ankles = torch.zeros(29)
         ankles[[4, 10]] = 1. / .25  # X2 active action scale
         self.register_buffer("ankles", ankles)
@@ -236,7 +238,8 @@ class CourseStudent(WalkStopStudent):
         side, offset = memory.landmark.unbind(1)
         # Keep lateral clearance until the pelvis passes the observed face. Then
         # blend back towards the actual goal over 0.6 m of odometry.
-        bypass = side * ((front - offset + .90) / .60).clamp(0., 1.)
+        end, width = self.return_window.unbind()
+        bypass = side * ((front - offset + end) / width).clamp(0., 1.)
         forward = front - (offset - .85).clamp_min(0.) * bypass.abs()
         cross = sn * dx + cs * dy + .90 * bypass + self.right_margin * bypass.clamp_max(0.)
         x, y = cs * forward + sn * cross, cs * cross - sn * forward
@@ -254,7 +257,8 @@ class CourseStudent(WalkStopStudent):
 
 def navigation_model(saved=None):
     if saved is not None and "steering" in saved["model"]:
-        return CourseStudent(wide_right="right_margin" in saved["model"])
+        return CourseStudent(wide_right="right_margin" in saved["model"],
+                             early_return="return_window" in saved["model"])
     if saved is not None and "centers" not in saved["model"]:
         return NavGTrXL()
     return WalkStopStudent()

@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+from hashlib import sha256
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -26,6 +27,34 @@ from che_lab.core.x2_nav import (
     course_layout, student_state, with_course_heading,
 )
 from rsl_rl_amp.modules.nav_gtrxl import navigation_model
+
+
+class OnnxStudent:
+    """Single-stream inference with explicit state. Never load the training model."""
+
+    def __init__(self, path, spec):
+        import onnxruntime as ort
+        meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        if meta["onnx_sha256"] != sha256(path.read_bytes()).hexdigest():
+            raise ValueError("ONNX and metadata mismatch")
+        if list(spec.active_joint_names) != meta["joints"]:
+            raise ValueError("X2 joint order mismatch")
+        np.testing.assert_allclose(meta["action_scale"], spec.active_action_scale)
+        np.testing.assert_allclose(meta["default_position"], spec.default_active_pos)
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        self.session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
+        self.names = [x.name for x in self.session.get_inputs()]
+        self.cache = [np.zeros(v.shape, dtype=np.int64 if v.type == "tensor(int64)" else np.float32)
+                      for v in self.session.get_inputs()[4:]]
+        self.cache[self.names[4:].index("stamp")].fill(-1)
+        self.first = True
+
+    def __call__(self, obs, stream):
+        values = [obs.numpy(), stream.image.numpy(), stream.stamp.numpy(), np.array([self.first])]
+        action, *self.cache = self.session.run(None, dict(zip(self.names, values + self.cache)))
+        self.first = False
+        return torch.from_numpy(action), int(self.cache[self.names[4:].index("landmark")][0, 0])
 
 
 def head_depth(model, data):
@@ -70,6 +99,10 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         # Use the same rounded coordinates as the compiled collision and ray geometry.
         post_xy = model.geom_pos[post_id, :2]
         body_ids = np.where(model.body_rootid == model.body("pelvis").id)[0]
+        colliders = np.where(np.isin(model.geom_bodyid, body_ids)
+                             & ((model.geom_contype != 0) | (model.geom_conaffinity != 0)))[0].tolist()
+        if not colliders:
+            raise ValueError("No robot collision geometries")
     if contact_time is not None:
         if not np.isfinite(contact_time) or contact_time < 2 * model.opt.timestep:
             raise ValueError("Contact time must span at least two simulation steps")
@@ -77,7 +110,10 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         mujoco.mj_forward(model, data)
     q, v, motors = get_mujoco_joint_bindings(model, spec.active_joint_names)
     hq, hv, hm = get_mujoco_joint_bindings(model, spec.extra_locked_joints)
-    if student:
+    onnx = None
+    if student and Path(student).suffix == ".onnx":
+        onnx = OnnxStudent(Path(student), spec)
+    elif student:
         saved = torch.load(student, map_location="cpu", weights_only=True)
         net = navigation_model(saved).eval()
         net.load_state_dict(saved["model"])
@@ -96,6 +132,8 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
     collision = False
     inference_ms = []
     gap = float("inf")
+    surface_gap = float("inf")
+    bypass = 0
     for t in range(800):
         xy = data.qpos[:2]
         yaw = quat_wxyz_to_yaw_np(data.qpos[3:7])
@@ -115,16 +153,19 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         if stream.stamp.item() > stamp.item():
             previous = pose
         start = perf_counter()
-        if student:
+        if onnx:
+            raw, bypass = onnx(with_course_heading(obs, pose[:, 2] - start_yaw), stream)
+        elif student:
             image = stream.image if stream.stamp.item() > stamp.item() else None
             raw, _, memory = net(with_course_heading(obs, pose[:, 2] - start_yaw), image, stream.stamp, memory)
+            bypass = int(memory.landmark[0, 0])
         else:
             x = build_obs_posture_5d_np(spec, data.qvel[3:6], gravity, data.qpos[2],
                                         plan.commands()[0].numpy(), data.qpos[q], data.qvel[v],
                                         last[0].numpy(), height_error=True, heading_error=yaw)
             raw = teacher(batch(x).clamp(-500, 500))
         inference_ms.append((perf_counter() - start) * 1000)
-        last = applied_action(raw, batch(spec.active_action_scale))
+        last = raw if onnx else applied_action(raw, batch(spec.active_action_scale))
         target = spec.default_active_pos + spec.active_action_scale * last[0].numpy()
         for _ in range(10):
             torque = spec.stiffness_29 * (target - data.qpos[q]) - spec.damping_29 * data.qvel[v]
@@ -138,6 +179,12 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         if boxes:
             delta = np.abs(data.xpos[body_ids, :2] - post_xy) - model.geom_size[post_id, :2]
             gap = min(gap, float(np.linalg.norm(delta.clip(min=0), axis=1).min()))
+            # At 50 Hz, prune using enclosing spheres. Contacts are still tested at 500 Hz.
+            lower = (np.linalg.norm(data.geom_xpos[colliders] - data.geom_xpos[post_id], axis=1)
+                     - model.geom_rbound[colliders] - model.geom_rbound[post_id])
+            for j in np.flatnonzero(lower < surface_gap):
+                dist = mujoco.mj_geomDistance(model, data, post_id, colliders[j], 6., None)
+                surface_gap = min(surface_gap, dist)
         distance = (goal - batch(data.qpos[:2])).norm(dim=1)
         plan.advance(distance)
         dyaw = quat_wxyz_to_yaw_np(data.qpos[3:7]) - yaw
@@ -150,7 +197,7 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         rows.append(dict(tick=t, depth_tick=int(stream.stamp), valid=float(stream.image[:, 1].mean()),
                          x=data.qpos[0], y=data.qpos[1], height=data.qpos[2], distance=float(distance),
                          speed=np.linalg.norm(data.qvel[:2]), yaw_rate=rate, held=int(meter.held),
-                         bypass=int(memory.landmark[0, 0]) if student else 0, collision=collision,
+                         bypass=bypass, collision=collision,
                          tilt_x=gravity[0], ankle_pitch_l=target[4], ankle_pitch_r=target[10]))
         if collision or fallen or success.item():
             status = "collision" if collision else "fall" if fallen else "success"
@@ -164,7 +211,8 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
     summary = dict(status=status, controller=str(student or "Posture-v2/2500"), brake_at=brake_at,
                    goal_x=gx, goal_y=gy, start_yaw=start_yaw, post_x=px, post_y=py,
                    seed=seed, noise=noise, blind=blind, bypass=rows[-1]["bypass"],
-                   min_link_origin_gap_m=gap if boxes else None, inference_p95_ms=float(np.percentile(inference_ms, 95)),
+                   min_link_origin_gap_m=gap if boxes else None, min_surface_gap_50hz_m=surface_gap if boxes else None,
+                   inference_p95_ms=float(np.percentile(inference_ms, 95)),
                    contact_time_override=contact_time, simulation_dt=model.opt.timestep,
                    duration_s=round(data.time, 5), min_error_m=min(r["distance"] for r in rows),
                    final_error_m=rows[-1]["distance"], held_s=rows[-1]["held"] * DT)
@@ -175,7 +223,7 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--student", type=Path, help="Nav student .pt, otherwise run the pinned teacher")
+    parser.add_argument("--student", type=Path, help="Nav student .pt or .onnx, otherwise run the pinned teacher")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--course", choices=("straight", "turn", "pillar"), default="straight")
     parser.add_argument("--trials", type=int, default=1)
