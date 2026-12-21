@@ -21,7 +21,11 @@ def imitate(model, optimizer, sequence, labels, lengths, scale, steps=50):
         raise ValueError("No successful teacher demonstrations")
     ids = ids[torch.randperm(len(ids), device=ids.device)]
     memory = model.initial(len(ids))
-    losses = []
+    # The environments brake almost in sync. Updating after every chunk
+    # overwrites early walking feedback with gradients from the final hold.
+    optimizer.zero_grad(set_to_none=True)
+    total = labels.new_zeros(())
+    count = lengths[ids].sum() * labels.shape[-1]
     for start in range(0, int(lengths.max()), steps):
         end = min(start + steps, len(sequence.state))
         batch = sequence.slice(start, end, ids)
@@ -29,10 +33,12 @@ def imitate(model, optimizer, sequence, labels, lengths, scale, steps=50):
         memory = memory.detach()
         mask = torch.arange(start, end, device=ids.device)[:, None] < lengths[ids]
         prediction = applied_action(mean.flatten(0, 1), scale).view_as(mean)
-        loss = F.mse_loss(prediction[mask], labels[start:end, ids][mask])
-        optimize(loss, optimizer, model.parameters())
-        losses.append(loss.detach())
-    return torch.stack(losses).mean().item()
+        loss = F.mse_loss(prediction[mask], labels[start:end, ids][mask], reduction="sum") / count
+        loss.backward()
+        total += loss.detach()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+    optimizer.step()
+    return total.item()
 
 
 def gae(rewards, values, dones, bootstrap, gamma, lam):

@@ -125,6 +125,7 @@ class NavGTrXL(nn.Module):
                       torch.where(fresh, stamp, memory.stamp))
 
     def forward(self, obs, image, stamp, memory):
+        obs = obs[:, :STATE_DIM]
         if image is not None:
             memory = self.remember(obs, image, stamp, memory)
         features = torch.cat((obs, memory.feature), 1)
@@ -132,3 +133,58 @@ class NavGTrXL(nn.Module):
 
     def distribution(self, mean):
         return torch.distributions.Normal(mean, self.log_std.clamp(-4., -.5).exp())
+
+
+class WalkStopStudent(NavGTrXL):
+    """Transfer balance feedback once, learn the goal response from successful straight approaches."""
+
+    def __init__(self):
+        super().__init__()
+        # Triangular basis functions on longitudinal remaining distance. Positive
+        # and negative distances must be distinct after passing the target.
+        self.register_buffer("centers", torch.linspace(-.15, .75, 19))
+        self.actor = mlp(94 + 2 + len(self.centers), 29).requires_grad_(False)
+        self.adaptation = nn.Linear(STATE_DIM + self.width, 256, bias=False)
+        nn.init.zeros_(self.adaptation.weight)
+
+    def basis(self, obs):
+        remaining = (obs[..., 94] * obs[..., 95]).clamp(-.15, .75)
+        return (1 - (remaining[..., None] - self.centers).abs() / .05).clamp_min(0.)
+
+    @torch.no_grad()
+    def fit_course(self, teacher, states, commands, lengths):
+        # Offline least squares on accepted labels. Fold speed and height into
+        # the first layer so that there are no teacher commands at inference.
+        valid = torch.arange(len(states), device=states.device)[:, None] < lengths
+        design = self.basis(states[valid])
+        labels = commands[valid][:, [0, 3]]
+        if not len(labels) or not torch.isfinite(labels).all():
+            raise ValueError("Expected finite command labels from accepted trajectories")
+        fit = torch.linalg.lstsq(design.cpu().double(), labels.cpu().double(), driver="gelsd").solution
+        fit = fit.to(design).clamp(labels.amin(0), labels.amax(0))
+        speed, height = fit.T
+        self.actor[2:].load_state_dict(teacher[2:].state_dict())
+        dst, src = self.actor[0], teacher[0]
+        w = src.weight
+        dst.weight[:, :7] = w[:, :7]
+        dst.weight[:, 7:94] = w[:, 14:101]
+        dst.weight[:, 94:96] = w[:, 102:104]
+        dst.weight[:, 6] += 10. * w[:, 101]
+        dst.weight[:, 96:] = (w[:, 7:8] * speed +
+                              (w[:, 10:11] - 10. * w[:, 101:102]) * (height - .64))
+        dst.bias.copy_(src.bias + .64 * w[:, 10] + w[:, 11] - 6.4 * w[:, 101])
+
+    def forward(self, obs, image, stamp, memory):
+        state = obs[:, :STATE_DIM]
+        if image is not None:
+            memory = self.remember(state, image, stamp, memory)
+        fast = torch.cat((obs[:, :94], obs[:, STATE_DIM:], self.basis(state)), dim=1)
+        fused = torch.cat((state, memory.feature), 1)
+        hidden = self.actor[0](fast) + .02 * self.adaptation(fused)
+        return self.actor[1:](hidden), self.critic(fused).squeeze(-1), memory
+
+
+def navigation_model(saved=None):
+    if saved is not None and "centers" not in saved["model"]:
+        return NavGTrXL()
+    return WalkStopStudent()

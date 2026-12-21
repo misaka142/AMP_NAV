@@ -105,6 +105,11 @@ def local_xy(delta, yaw):
     return torch.stack((c*x + s*y, c*y - s*x), 1)
 
 
+def with_course_heading(state, yaw_since_reset):
+    """Append relative odometry, with zero corresponding to the start orientation."""
+    return torch.cat((state, yaw_since_reset.sin()[:, None], (yaw_since_reset.cos() - 1.)[:, None]), 1)
+
+
 def student_state(omega, gravity, height, q_rel, qd, last, goal, pose, previous, age):
     """pose=(x,y,yaw). previous is the last accepted visual update pose."""
     body = torch.cat((omega * .25, gravity, height[:, None], q_rel, qd * .05, last), 1)

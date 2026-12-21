@@ -19,9 +19,9 @@ from che_lab.core.nav_teacher import load_teacher
 from che_lab.core.obs_builder import build_obs_posture_5d_np, projected_gravity_from_quat_np
 from che_lab.core.perception import quat_wxyz_to_yaw_np
 from che_lab.core.x2_nav import (
-    CAMERA, DT, VISION_PERIOD, Approach, DepthStream, StopMeter, applied_action, student_state,
+    CAMERA, DT, VISION_PERIOD, Approach, DepthStream, StopMeter, applied_action, student_state, with_course_heading,
 )
-from rsl_rl_amp.modules.nav_gtrxl import NavGTrXL
+from rsl_rl_amp.modules.nav_gtrxl import navigation_model
 
 
 def head_depth(model, data):
@@ -61,8 +61,9 @@ def run(output, student=None, brake_at=.62, contact_time=None):
     q, v, motors = get_mujoco_joint_bindings(model, spec.active_joint_names)
     hq, hv, hm = get_mujoco_joint_bindings(model, spec.extra_locked_joints)
     if student:
-        net = NavGTrXL().eval()
-        net.load_state_dict(torch.load(student, map_location="cpu", weights_only=True)["model"])
+        saved = torch.load(student, map_location="cpu", weights_only=True)
+        net = navigation_model(saved).eval()
+        net.load_state_dict(saved["model"])
         memory = net.initial(1)
     else:
         teacher, _ = load_teacher()
@@ -93,7 +94,7 @@ def run(output, student=None, brake_at=.62, contact_time=None):
             previous = pose
         if student:
             image = stream.image if stream.stamp.item() > stamp.item() else None
-            raw, _, memory = net(obs, image, stream.stamp, memory)
+            raw, _, memory = net(with_course_heading(obs, pose[:, 2]), image, stream.stamp, memory)
         else:
             x = build_obs_posture_5d_np(spec, data.qvel[3:6], gravity, data.qpos[2],
                                         plan.commands()[0].numpy(), data.qpos[q], data.qvel[v],

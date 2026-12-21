@@ -8,6 +8,7 @@ from che_lab.core.obs_builder import build_obs_torch
 from che_lab.core.perception import quat_wxyz_to_yaw_torch
 from che_lab.core.x2_nav import (
     CAMERA, DT, GOAL_RADIUS, STATE_DIM, VISION_PERIOD, Approach, DepthStream, StopMeter, student_state,
+    with_course_heading,
 )
 from .direct_nav_env import CHENavigationDirectEnv, CHENavigationEnvCfg
 
@@ -37,7 +38,7 @@ class X2NavCfg(CHENavigationEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
-        self.observation_space = STATE_DIM
+        self.observation_space = STATE_DIM + 2
         self.state_space = 0
         self.scene.num_envs = 64
         self.scene.env_spacing = 16.
@@ -58,6 +59,7 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.approach = Approach(self.num_envs, self.device, cfg.brake_at)
         self.previous_pose = torch.zeros(self.num_envs, 3, device=self.device)
         self.last_yaw = torch.zeros(self.num_envs, device=self.device)
+        self.start_yaw = torch.zeros_like(self.last_yaw)
         self._observed_tick = -1
 
     def _reset_idx(self, env_ids):
@@ -70,10 +72,12 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.approach.reset(env_ids)
         self.commands_5d[env_ids] = self.approach.commands()[env_ids]
         self.previous_pose[env_ids, :2] = self.scene.env_origins[env_ids, :2]
-        self.previous_pose[env_ids, 2] = 0.
-        self.last_yaw[env_ids] = 0.
+        initial = quat_wxyz_to_yaw_torch(self.robot.data.default_root_state[env_ids, 3:7])
+        self.start_yaw[env_ids] = initial
+        self.previous_pose[env_ids, 2] = initial
+        self.last_yaw[env_ids] = initial
         self.goal_xy_w[env_ids] = self.scene.env_origins[env_ids, :2]
-        self.goal_xy_w[env_ids, 0] += 3.
+        self.goal_xy_w[env_ids] += 3. * torch.stack((initial.cos(), initial.sin()), 1)
         self.prev_goal_dist[env_ids] = 3.
         self._observed_tick = -1
 
@@ -107,6 +111,7 @@ class X2NavEnv(CHENavigationDirectEnv):
         vx, vy = d.root_lin_vel_b[:, :2].unbind(1)
         side = (vy.abs() > .12) & (vy.abs() > vx.abs())
         cmd[:, 4] = torch.where(d.root_pos_w[:, 2] <= .52, 1., 2. * side.float())
+        state = with_course_heading(state, pose[:, 2] - self.start_yaw)
         self._nav_obs = dict(policy=state, amp=self._get_amp_obs(cmd),
                              depth=self.stream.image, stamp=self.stream.stamp.clone())
         self._observed_tick = tick

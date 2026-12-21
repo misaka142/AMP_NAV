@@ -154,6 +154,7 @@ def test_imitation_backprop_and_failed_stream_exclusion():
     old = net.encoder[0].weight.detach().clone()
     loss = imitate(net, opt, seq, target + .1, torch.tensor([12, 0]), torch.full((1, 29), .25), steps=6)
     assert 0 < loss < 1 and not torch.equal(old, net.encoder[0].weight)
+    assert opt.state[net.encoder[0].weight]["step"].item() == 1
     with pytest.raises(ValueError, match="No successful"):
         imitate(net, opt, seq, target, torch.zeros(2).long(), torch.ones(29))
 
@@ -163,6 +164,33 @@ def test_no_bootstrap_across_episode_boundary():
     done = torch.tensor([[True, False], [False, True]])
     adv = gae(r, r * 0, done, torch.ones(2), 1., 1.)
     assert adv.tolist() == [[1., 5.], [2., 3.]]
+
+
+def test_course_fit_preserves_feedback_and_rejects_failed_episodes():
+    from rsl_rl_amp.modules.nav_gtrxl import WalkStopStudent, mlp
+    torch.manual_seed(8)
+    model = WalkStopStudent()
+    teacher = mlp(104, 29)
+    forward = torch.linspace(-.12, 3., 400)
+    obs = torch.zeros(400, 2, STATE_DIM + 2)
+    obs[:, :, 6] = .64
+    obs[:, :, 94] = forward.abs()[:, None]
+    obs[:, :, 95] = forward.sign()[:, None]
+    obs[:, :, -2] = .06
+    cmd = torch.zeros(400, 2, 5)
+    cmd[:, 0, 0] = ((forward + .05) / .65).clamp(0., 1.) * .5
+    cmd[:, 0, 3] = .64
+    cmd[:, 1] = float("nan")
+    model.fit_course(teacher, obs, cmd, torch.tensor([400, 0]))
+    assert not any(p.requires_grad for p in model.actor.parameters())
+    assert model.actor[0].weight.isfinite().all()
+    x = torch.zeros(2, 104)
+    x[:, 6] = x[:, 10] = .64
+    x[:, 11] = 1.
+    x[:, 102] = .06
+    x[1, 7] = .5
+    action, _, _ = model(obs[[0, -1], 0], None, None, model.initial(2))
+    torch.testing.assert_close(action, teacher(x), rtol=1e-4, atol=2e-5)
 
 
 class TinyEnv:
@@ -208,7 +236,8 @@ def test_real_teacher_labels_and_student_ppo_update(tmp_path):
     teacher, snapshot = load_teacher(path)
     assert not any(p.requires_grad for p in teacher.parameters())
     env = TinyEnv()
-    seq, labels, lengths = episodes(env, tmp_path, teacher=teacher)
+    seq, labels, lengths, commands = episodes(env, tmp_path, teacher=teacher)
+    torch.testing.assert_close(commands[3], torch.full((2, 4), .03))
     assert lengths.tolist() == [15, 0] and len(seq.frames) == 4
     expected = applied_action(teacher(torch.full((2, 104), .03)), env.active_action_scale)
     torch.testing.assert_close(labels[3], expected)

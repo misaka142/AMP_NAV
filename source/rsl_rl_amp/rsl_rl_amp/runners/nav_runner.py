@@ -10,7 +10,7 @@ from che_lab.core.nav_teacher import TEACHER_SHA, load_teacher
 from che_lab.core.x2_amp import X2MotionDataset
 from che_lab.core.x2_nav import CAMERA, DT, TASK, VISION_PERIOD, applied_action
 from rsl_rl_amp.algorithms.nav_learning import NavPPO, imitate
-from rsl_rl_amp.modules.nav_gtrxl import NavGTrXL
+from rsl_rl_amp.modules.nav_gtrxl import navigation_model
 from rsl_rl_amp.storage.nav_sequence import Recorder
 
 
@@ -30,7 +30,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
     n = env.num_envs
     memory = None if teaching else model.initial(n)
     recorder = Recorder(env.cfg.depth_delay)
-    labels, metrics = [], []
+    labels, metrics, commands = [], [], []
     alive = torch.ones(n, dtype=torch.bool, device=env.device)
     start = env.common_step_counter
     frames = []
@@ -38,7 +38,9 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
         tick = env.common_step_counter
         image = recorder.record(obs, tick)
         if teaching:
-            action = teacher(env.teacher_observation())
+            teacher_obs = env.teacher_observation()
+            commands.append(teacher_obs[:, 7:11].clone())
+            action = teacher(teacher_obs)
         else:
             action, _, memory = model(obs["policy"], image, obs["stamp"], memory)
         action = applied_action(action, env.active_action_scale)
@@ -99,12 +101,13 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
         usable = lengths * accepted
         torch.save(dict(start_tick=start, dt=DT, states=seq.state, stamps=seq.stamp,
                         episode_ids=torch.arange(n, device=env.device),
-                        images=seq.frames, actions=actions, done=seq.done, first_lengths=lengths,
+                        images=seq.frames, actions=actions, commands=torch.stack(commands),
+                        done=seq.done, first_lengths=lengths,
                         accepted_lengths=usable, metrics=data, teacher_sha=TEACHER_SHA),
                    output / "rollout.pt")
         if not accepted.any():
             raise RuntimeError("No acceptable demonstrations. Inspect teacher_episodes.csv and rollout.pt.")
-        return seq, actions, usable
+        return seq, actions, usable, torch.stack(commands)
 
 
 def run_navigation(env, cfg, args, directory):
@@ -121,13 +124,15 @@ def run_navigation(env, cfg, args, directory):
                 default_position=spec.default_active_pos.tolist(), control_dt=DT, depth_period=VISION_PERIOD,
                 depth_delay=env.cfg.depth_delay, brake_at=env.cfg.brake_at,
                 normalization="fixed: omega*0.25, qd*0.05, depth_m/6, goal_m")
-    (out / "navigation.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    model = NavGTrXL().to(env.device)
     saved = None
     if args.resume_ckpt:
         saved = torch.load(args.resume_ckpt, map_location=env.device, weights_only=True)
         if saved["meta"]["task"] != TASK:
             raise ValueError("Expected a navigation student checkpoint")
+    model = navigation_model(saved).to(env.device)
+    meta.update(model_type=type(model).__name__, state_dim=env.cfg.observation_space)
+    (out / "navigation.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if saved:
         model.load_state_dict(saved["model"])
     if stage in ("ppo", "eval") and saved is None:
         raise ValueError("Use --resume_ckpt with a distilled navigation checkpoint")
@@ -138,9 +143,9 @@ def run_navigation(env, cfg, args, directory):
     if bank.observation_dim != 261 or len(bank.motion_files) != 38:
         raise ValueError("V4 / AMP layout mismatch")
     if stage == "bc":
+        sequence, labels, lengths, commands = episodes(env, out, teacher=teacher, video=args.nav_video)
         if saved is None:
-            model.warm_start(teacher)
-        sequence, labels, lengths = episodes(env, out, teacher=teacher, video=args.nav_video)
+            model.fit_course(teacher, sequence.state, commands, lengths)
         optimizer = torch.optim.Adam(model.parameters(), lr=cfg.algorithm.learning_rate)
     else:
         rl = NavPPO(env, model, bank, snapshot, cfg)
