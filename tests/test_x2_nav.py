@@ -193,6 +193,20 @@ def test_course_fit_preserves_feedback_and_rejects_failed_episodes():
     torch.testing.assert_close(action, teacher(x), rtol=1e-4, atol=2e-5)
 
 
+def test_value_fitting_cannot_rewrite_visual_policy_features():
+    from rsl_rl_amp.modules.nav_gtrxl import WalkStopStudent
+    m = WalkStopStudent()
+    obs = torch.randn(2, STATE_DIM + 2)
+    with torch.no_grad():
+        m.adaptation.weight.normal_(std=.01)
+    mu, value, _ = m(obs, torch.rand(2, 2, 48, 64), torch.zeros(2, dtype=torch.long), m.initial(2))
+    value.sum().backward(retain_graph=True)
+    assert m.critic[0].weight.grad is not None
+    assert m.encoder[0].weight.grad is None
+    mu.square().mean().backward()
+    assert m.encoder[0].weight.grad.norm() > 0
+
+
 class TinyEnv:
     """Tensor interface stub for optimizer/recording tests only. No simulated dynamics."""
     num_envs = 2

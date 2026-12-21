@@ -75,6 +75,9 @@ def main() -> None:
     env_cfg.seed = args_cli.seed
 
     agent_cfg = runner_factory()
+    if navigation and args_cli.nav_stage == "ppo":
+        agent_cfg.algorithm.learning_rate = 1.e-5
+        agent_cfg.policy.init_noise_std = .03
     if args_cli.max_iterations is not None:
         agent_cfg.max_iterations = args_cli.max_iterations
     agent_cfg.seed = args_cli.seed

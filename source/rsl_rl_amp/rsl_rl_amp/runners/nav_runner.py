@@ -2,6 +2,7 @@
 import csv
 from dataclasses import asdict
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -148,6 +149,10 @@ def run_navigation(env, cfg, args, directory):
             model.fit_course(teacher, sequence.state, commands, lengths)
         optimizer = torch.optim.Adam(model.parameters(), lr=cfg.algorithm.learning_rate)
     else:
+        if saved["meta"]["stage"] == "bc":
+            # Set exploration only at the BC -> PPO transition, never on resume.
+            with torch.no_grad():
+                model.log_std.fill_(math.log(cfg.policy.init_noise_std))
         rl = NavPPO(env, model, bank, snapshot, cfg)
         optimizer = rl.opt
 

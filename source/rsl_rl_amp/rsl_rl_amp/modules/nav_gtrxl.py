@@ -181,7 +181,8 @@ class WalkStopStudent(NavGTrXL):
         fast = torch.cat((obs[:, :94], obs[:, STATE_DIM:], self.basis(state)), dim=1)
         fused = torch.cat((state, memory.feature), 1)
         hidden = self.actor[0](fast) + .02 * self.adaptation(fused)
-        return self.actor[1:](hidden), self.critic(fused).squeeze(-1), memory
+        # The initially random value head must not rewrite the distilled memory.
+        return self.actor[1:](hidden), self.critic(fused.detach()).squeeze(-1), memory
 
 
 def navigation_model(saved=None):

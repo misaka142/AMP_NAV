@@ -62,11 +62,11 @@ trainreg run -- python -u scripts/train_amp.py --task CHE-X2-Nav-GTrXL-v0 --nav_
 
 检查终端打印的 `[nav]` 目录，位于 `outputs/logs/che_x2_nav_gtrxl_v0/`。先看 teacher_episodes.csv、teacher.mp4 和 rollout.pt，确认真实深度、时间戳与制动。rollout.pt 的 images 按片段步号索引，stamps 是全局采集步号，帧龄在 states 最后一列。第 i 列只使用 accepted_lengths[i] 之前的样本。失败回合与自动重置后的尾部不参与蒸馏。再看 training.csv、bc_2.pt、student_episodes.csv、student.mp4 和 navigation.json。
 
-确认示范、学生闭环和资源占用后再试 PPO。下面的 read 接收本人选择的学生权重路径，`--resume_ckpt` 指向该文件，10 轮各采 50 个控制步。每次重启都须重新登记。相同阶段续训时恢复优化器和迭代次数，仿真从新回合开始。
+确认示范、学生闭环和资源占用后再试 PPO。下面的 read 接收本人选择的学生权重路径，`--resume_ckpt` 指向该文件，20 轮各采 50 个控制步，覆盖至少一个完整时限。首次转入 PPO 的探索标准差为 0.03，学习率为 0.00001。价值网络读取已切断梯度的融合特征，避免随机初始化的价值函数干扰步态。登记服务器每次重启都须重新登记。相同阶段续训时恢复优化器和迭代次数，仿真从新回合开始。
 
 ```bash
 read -r -p '学生 bc_2.pt 绝对路径 ' student
-test -f "$student" && trainreg run -- python -u scripts/train_amp.py --task CHE-X2-Nav-GTrXL-v0 --nav_stage ppo --resume_ckpt "$student" --num_envs 64 --max_iterations 10 --device cuda:0 --rldevice cuda:0 --seed 42 --headless --enable_cameras
+test -f "$student" && trainreg run -- python -u scripts/train_amp.py --task CHE-X2-Nav-GTrXL-v0 --nav_stage ppo --resume_ckpt "$student" --num_envs 64 --max_iterations 20 --device cuda:0 --rldevice cuda:0 --seed 42 --headless --enable_cameras
 ```
 
 后续用 `--nav_stage eval`、所选 `--resume_ckpt`、`--num_envs 20` 和固定种子做独立评测。逐回合核查终点、跌倒和停稳，至少 19/20 后再进入单障碍阶段。并行空场的初态相同，需记录随机种子和传感器扰动，不能把重复试验当作场景泛化证据。下一阶段再验证真实碰撞、低梁与门框的可见性、显式记忆 ONNX 导出及部署接口。
