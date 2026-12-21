@@ -6,6 +6,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from che_lab.core.x2_nav import CAMERA, STATE_DIM, ankle_brake
+from che_lab.core.x2_beam import BEAM_ID, LOW_HEIGHT, LOW_SPEED, beam_fraction, beam_view
 
 
 class Memory(NamedTuple):
@@ -13,7 +14,7 @@ class Memory(NamedTuple):
     length: torch.Tensor
     feature: torch.Tensor
     stamp: torch.Tensor   # last accepted capture tick, -1 on reset
-    landmark: torch.Tensor  # [batch, 2] bypass sign and estimated post-to-goal distance
+    landmark: torch.Tensor  # [batch, 2] direction (+/-1), beam (2) or empty (0), and offset
 
     def detach(self):
         return Memory(*(x.detach() for x in self))
@@ -235,7 +236,8 @@ class CourseStudent(WalkStopStudent):
         if image is not None:
             landmark = self.observe_post(image, stamp, memory, front)
             memory = self.remember(state, image, stamp, memory)._replace(landmark=landmark)
-        side, offset = memory.landmark.unbind(1)
+        kind, offset = memory.landmark.unbind(1)
+        side = torch.where(kind == BEAM_ID, 0., kind)
         # Keep lateral clearance until the pelvis passes the observed face. Then
         # blend back towards the actual goal over 0.6 m of odometry.
         end, width = self.return_window.unbind()
@@ -247,15 +249,54 @@ class CourseStudent(WalkStopStudent):
         turn = (y / x.clamp_min(.8)).clamp(-.48, .48) * gate
         lateral = (y * .45).clamp(-.18, .18) * gate
         heading = torch.stack((-.25 * turn, torch.zeros_like(turn)), 1)
+        if hasattr(self, "duck_projection"):
+            # Front is reconstructed from the goal and odometry, offset from depth.
+            blend = beam_fraction(front - offset) * (kind == BEAM_ID).float()
+            heading = torch.lerp(heading, obs[:, 101:103], blend[:, None])
+            turn = turn * (1. - blend)
+            lateral = torch.lerp(lateral, ((sn * dx + cs * dy) * .24).clamp(-.06, .06), blend)
         fast = torch.cat((obs[:, :94], heading, self.basis(state)), 1)
         fused = torch.cat((state, memory.feature), 1)
         steer = F.linear(torch.stack((lateral, 1.1 * turn), 1), self.steering)
         hidden = self.actor[0](fast) + steer + .02 * self.adaptation(fused)
+        if hasattr(self, "duck_projection"):
+            crouch = (.64 - (.64 - LOW_HEIGHT) * blend <= .52).float()
+            hidden = hidden + F.linear(torch.stack((blend, crouch), 1), self.duck_projection)
         action = self.actor[1:](hidden) + ankle_brake(state)[:, None] * self.ankles
         return action, self.critic(fused.detach()).squeeze(-1), memory
 
 
+class BeamStudent(CourseStudent):
+    """Keep the existing walk/turn/brake response and transfer the teacher's crouch feedback."""
+
+    def __init__(self):
+        super().__init__(wide_right=True, early_return=True)
+        self.register_buffer("duck_projection", torch.zeros(256, 2))
+
+    @classmethod
+    @torch.no_grad()
+    def transfer(cls, base, teacher):
+        if type(base) is not CourseStudent or not base.right_margin.item():
+            raise ValueError("Beam training requires a wide-margin CourseStudent")
+        net = cls().to(base.log_std.device)
+        net.load_state_dict({**net.state_dict(), **base.state_dict()})
+        w = teacher[0].weight
+        net.duck_projection[:, 0] = ((LOW_SPEED - .50) * w[:, 7] +
+                                      (LOW_HEIGHT - .64) * (w[:, 10] - 10. * w[:, 101]))
+        net.duck_projection[:, 1] = w[:, 12] - w[:, 11]
+        return net
+
+    def observe_post(self, image, stamp, memory, front):
+        prior = super().observe_post(image, stamp, memory, front)
+        found, distance = beam_view(image)
+        fresh = (stamp > memory.stamp) & (memory.length < 4) & (memory.landmark[:, 0] == 0.)
+        proposal = torch.stack((torch.full_like(front, BEAM_ID), front - distance), 1)
+        return torch.where((found & fresh)[:, None], proposal, prior)
+
+
 def navigation_model(saved=None):
+    if saved is not None and "duck_projection" in saved["model"]:
+        return BeamStudent()
     if saved is not None and "steering" in saved["model"]:
         return CourseStudent(wide_right="right_margin" in saved["model"],
                              early_return="return_window" in saved["model"])

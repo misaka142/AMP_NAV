@@ -437,6 +437,7 @@ def build_arena_mjcf(
     descriptions_root: Path | None = None,
     seed: int = 0,
     goal_override_xy: tuple[float, float] | None = None,
+    head_guard_radius: float | None = None,
 ) -> tuple[mujoco.MjModel, mujoco.MjData, NavigationScenario]:
     """Compile a complete MuJoCo `MjModel` & `MjData` with ground, robot, obstacles, and goal marker."""
     desc_root = descriptions_root or (CHE_ROOT / "descriptions" / "robots")
@@ -470,6 +471,13 @@ def build_arena_mjcf(
     worldbody = root.find("worldbody")
     assert worldbody is not None
 
+    if head_guard_radius is not None:
+        head = worldbody.find(".//body[@name='head_pitch_link']")
+        if spec.robot_name != "x2" or head is None or not 0 < head_guard_radius < .2:
+            raise ValueError("Expected a valid X2 head guard")
+        ET.SubElement(head, "geom", name="nav_head_guard", type="sphere", group="5",
+                      size=str(head_guard_radius), rgba="0 0 0 0", contype="2", conaffinity="0")
+
     # Add ground plane (contype=2, conaffinity=3 so raycasts & robot feet both hit it cleanly)
     ET.SubElement(
         worldbody,
@@ -501,7 +509,7 @@ def build_arena_mjcf(
                 "size": f"{hx:.4f} {hy:.4f} {hz:.4f}",
                 "group": "0",
                 "contype": "1",
-                "conaffinity": "1",
+                "conaffinity": "3" if head_guard_radius is not None else "1",
                 "rgba": f"{r:.3f} {g:.3f} {b:.3f} {a:.3f}",
             },
         )

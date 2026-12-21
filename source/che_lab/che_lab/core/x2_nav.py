@@ -21,7 +21,7 @@ POST_SIZE = (.30, .30, 1.60)
 
 
 def course_layout(course, n, seed):
-    """Independent of sensor noise, one reproducible row per stream (goal x/y, yaw, post x/y)."""
+    """One seeded row per stream (goal x/y, yaw, obstacle x, post y or beam underside)."""
     rng = np.random.default_rng(seed)
     layout = np.zeros((n, 5), dtype=np.float32)
     layout[:, 0] = 3.
@@ -31,6 +31,10 @@ def course_layout(course, n, seed):
         layout[:, 0] = 4.2
         layout[:, 3] = rng.uniform(1.65, 1.85, n)
         layout[:, 4] = rng.uniform(.08, .15, n) * np.where(np.arange(n) % 2, -1., 1.)
+    elif course == "beam":
+        layout[:, 0] = 3.65
+        layout[:, 3] = rng.uniform(1.64, 1.80, n)
+        layout[:, 4] = rng.uniform(1.15, 1.18, n)
     elif course != "straight":
         raise ValueError(f"Unknown course {course}")
     return layout

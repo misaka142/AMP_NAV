@@ -11,7 +11,7 @@ from che_lab.core.nav_teacher import TEACHER_SHA, load_teacher
 from che_lab.core.x2_amp import X2MotionDataset
 from che_lab.core.x2_nav import CAMERA, DT, TASK, VISION_PERIOD, applied_action
 from rsl_rl_amp.algorithms.nav_learning import NavPPO, imitate
-from rsl_rl_amp.modules.nav_gtrxl import CourseStudent, navigation_model
+from rsl_rl_amp.modules.nav_gtrxl import BeamStudent, CourseStudent, navigation_model
 from rsl_rl_amp.storage.nav_sequence import Recorder
 
 
@@ -37,6 +37,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
     frames = []
     layouts = env.layout.cpu().tolist() if hasattr(env, "layout") else None
     decisions = []
+    beam_samples = []
     for t in range(env.max_episode_length):
         tick = env.common_step_counter
         image = recorder.record(obs, tick)
@@ -55,6 +56,9 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
         done = term | timeout
         recorder.finish_step(done)
         m = info["nav"]
+        if "head_top" in m:
+            beam_samples.append(torch.stack([m[k] for k in
+                ("pelvis", "head_top", "shoulder", "torso", "entered", "cleared")], 1))
         metrics.append(torch.stack([alive, m["success"], m["fallen"], m["distance"], m["speed"],
                                     m["slip"], m["contacts"], m["waist_limit"], m["held"],
                                     m.get("collision", torch.zeros_like(alive)),
@@ -70,6 +74,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
     data = torch.stack(metrics)
     lengths = data[:, :, 0].sum(0).long()
     sides = torch.stack(decisions).cpu() if decisions else None
+    beam_data = torch.stack(beam_samples).cpu() if beam_samples else None
     rows = []
     for i, length in enumerate(lengths.tolist()):
         episode = data[:length, i].cpu()
@@ -88,9 +93,27 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
                          camera_coverage=coverage, accepted=accepted))
         if layouts is not None:
             gx, gy, yaw, px, py = layouts[i]
-            rows[-1].update(goal_x=gx, goal_y=gy, start_yaw=yaw, post_x=px, post_y=py,
-                            bypass=int(sides[length-1, i]) if sides is not None else 0,
-                            min_link_origin_gap_m=float(episode[:, 10].min()) if px else "")
+            kind = int(sides[length-1, i]) if sides is not None else 0
+            rows[-1].update(goal_x=gx, goal_y=gy, start_yaw=yaw)
+            if beam_data is not None:
+                profile = beam_data[:length, i]
+                overlap = torch.isfinite(episode[:, 10])
+                rows[-1].update(beam_x=px, beam_bottom=py, landmark=kind,
+                                under_beam=bool(profile[-1, 4]), cleared=bool(profile[-1, 5]),
+                                min_pelvis_m=float(profile[:, 0].min()), final_pelvis_m=float(profile[-1, 0]),
+                                min_head_gap_m=float(episode[:, 10].min()) if overlap.any() else "",
+                                max_shoulder_origin_m=float(profile[overlap, 2].max()) if overlap.any() else "",
+                                max_torso_origin_m=float(profile[overlap, 3].max()) if overlap.any() else "")
+                if i == 0:
+                    write_csv(output / f"{name}_beam.csv", [
+                        dict(tick=j, pelvis=float(p[0]), head_top=float(p[1]), shoulder_origin=float(p[2]),
+                             torso_origin=float(p[3]), entered=bool(p[4]), cleared=bool(p[5]),
+                             head_gap_m=float(episode[j, 10]) if overlap[j] else "",
+                             landmark=int(sides[j, i]) if sides is not None else 0)
+                        for j, p in enumerate(profile)])
+            else:
+                rows[-1].update(post_x=px, post_y=py, bypass=kind,
+                                min_link_origin_gap_m=float(episode[:, 10].min()) if px else "")
     write_csv(output / f"{name}_episodes.csv", rows)
     if not teaching:
         # Preserve one unpadded closed-loop stream for independent ONNX parity checks.
@@ -137,7 +160,7 @@ def run_navigation(env, cfg, args, directory):
     stage = args.nav_stage
     spec = env.robot_spec
     meta = dict(task=TASK, stage=stage, seed=cfg.seed, teacher_sha=TEACHER_SHA,
-                course=env.cfg.course, blind=env.cfg.blind,
+                course=env.cfg.course, blind=env.cfg.blind, head_pitch=env.cfg.head_pitch,
                 camera=asdict(CAMERA), padded_intrinsics=CAMERA.letterbox()[2],
                 joints=spec.active_joint_names, action_scale=spec.active_action_scale.tolist(),
                 default_position=spec.default_active_pos.tolist(), control_dt=DT, depth_period=VISION_PERIOD,
@@ -159,11 +182,13 @@ def run_navigation(env, cfg, args, directory):
         model.load_state_dict(saved["model"])
     if stage in ("ppo", "eval") and saved is None:
         raise ValueError("Use --resume_ckpt with a distilled navigation checkpoint")
-    upgrade = env.cfg.course != "straight" and not isinstance(model, CourseStudent)
+    beam = env.cfg.course == "beam"
+    upgrade = (not isinstance(model, BeamStudent) if beam else
+               env.cfg.course != "straight" and not isinstance(model, CourseStudent))
     if stage != "eval":
         teacher, snapshot = load_teacher(args.teacher_ckpt, env.device)
         if upgrade:
-            model = CourseStudent.transfer(model, teacher)
+            model = (BeamStudent if beam else CourseStudent).transfer(model, teacher)
             meta.update(source_iteration=saved["iteration"], source_stage=saved["meta"]["stage"])
     meta.update(model_type=type(model).__name__, state_dim=env.cfg.observation_space)
     if isinstance(model, CourseStudent):
@@ -176,6 +201,11 @@ def run_navigation(env, cfg, args, directory):
     (out / "navigation.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     if stage == "eval":
         return episodes(env, out, model=model.eval(), video=args.nav_video)
+    if beam and upgrade:
+        # Reject unusable geometry before collecting student experience. Never train on failed teacher tails.
+        episodes(env, out, teacher=teacher, video=args.nav_video)
+        torch.save(dict(meta=dict(meta, inference_only=True), iteration=0, model=model.state_dict()),
+                   out / "beam_initial.pt")
     bank = X2MotionDataset(cfg.amp_data, env, device=env.device)
     if bank.observation_dim != 261 or len(bank.motion_files) != 38:
         raise ValueError("V4 / AMP layout mismatch")

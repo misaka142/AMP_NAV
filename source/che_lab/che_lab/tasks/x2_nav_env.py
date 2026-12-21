@@ -6,6 +6,7 @@ from isaaclab.sensors import ContactSensor, ContactSensorCfg, TiledCamera, Tiled
 from isaaclab.utils import configclass
 
 from che_lab.core.obs_builder import build_obs_torch
+from che_lab.core.x2_beam import BEAM_SIZE, HEAD_RADIUS, beam_commands, beam_progress
 from che_lab.core.perception import quat_wxyz_to_yaw_torch
 from che_lab.core.x2_nav import (
     CAMERA, DT, GOAL_RADIUS, STATE_DIM, VISION_PERIOD, Approach, DepthStream, StopMeter, student_state,
@@ -30,6 +31,7 @@ class X2NavCfg(CHENavigationEnvCfg):
     brake_at: float = .62
     course: str = "straight"
     blind: bool = False
+    head_pitch: float = 0.
     head_camera: TiledCameraCfg = TiledCameraCfg(
         prim_path="/World/envs/env_.*/Robot/head_pitch_link/DepthCamera",
         offset=TiledCameraCfg.OffsetCfg(pos=CAMERA.position, rot=CAMERA.rotation, convention="world"),
@@ -52,16 +54,22 @@ class X2NavEnv(CHENavigationDirectEnv):
     def _setup_task_sensors(self):
         self.camera = TiledCamera(self.cfg.head_camera)
         self.scene.sensors["head_depth"] = self.camera
-        if self.cfg.course == "pillar":
-            path = "/World/envs/env_.*/Pillar"
+        beam = self.cfg.course == "beam"
+        if beam:
+            # The simplified URDF has a visual head, but no collision shape.
+            guard = sim_utils.SphereCfg(radius=HEAD_RADIUS, visible=False,
+                                        collision_props=sim_utils.CollisionPropertiesCfg())
+            guard.func("/World/envs/env_0/Robot/head_pitch_link/nav_guard", guard)
+        if self.cfg.course == "pillar" or beam:
+            path = "/World/envs/env_.*/Beam" if beam else "/World/envs/env_.*/Pillar"
             self.post = RigidObject(RigidObjectCfg(
                 prim_path=path,
                 spawn=sim_utils.CuboidCfg(
-                    size=POST_SIZE, activate_contact_sensors=True,
+                    size=BEAM_SIZE if beam else POST_SIZE, activate_contact_sensors=True,
                     rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True, disable_gravity=True),
                     collision_props=sim_utils.CollisionPropertiesCfg(),
                     visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(.88, .32, .12))),
-                init_state=RigidObjectCfg.InitialStateCfg(pos=(1.75, .1, .81))))
+                init_state=RigidObjectCfg.InitialStateCfg(pos=(1.72, 0., 1.30) if beam else (1.75, .1, .81))))
             self.scene.rigid_objects["post"] = self.post
             self.post_sensor = ContactSensor(ContactSensorCfg(prim_path=path, history_length=self.cfg.decimation))
             self.scene.sensors["post_contact"] = self.post_sensor
@@ -78,6 +86,12 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.start_yaw = torch.zeros_like(self.last_yaw)
         self.layout = torch.as_tensor(course_layout(cfg.course, self.num_envs, cfg.seed), device=self.device)
         self.post_xy = self.scene.env_origins[:, :2] + self.layout[:, 3:5]
+        self.under_beam = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        if cfg.course == "beam":
+            self.post_xy[:, 1] = self.scene.env_origins[:, 1]
+            self.head_id = self.robot.body_names.index("head_pitch_link")
+            self.shoulders = [self.robot.body_names.index(s + "_shoulder_roll_link") for s in ("left", "right")]
+            self.chest_id = self.robot.body_names.index("torso_link")
         self._observed_tick = -1
 
     def _reset_idx(self, env_ids):
@@ -97,9 +111,12 @@ class X2NavEnv(CHENavigationDirectEnv):
             root[:, 3], root[:, 6] = (.5 * initial).cos(), (.5 * initial).sin()
             self.robot.write_root_pose_to_sim(root, env_ids)
             self.command_state.reset(env_ids, initial, .635)
-        if self.cfg.course == "pillar":
+        if self.cfg.course in ("pillar", "beam"):
             pose = self.post.data.default_root_state[env_ids, :7].clone()
             pose[:, :2] = self.post_xy[env_ids]
+            if self.cfg.course == "beam":
+                self.under_beam[env_ids] = False
+                pose[:, 2] = self.layout[env_ids, 4] + BEAM_SIZE[2] / 2.
             self.post.write_root_pose_to_sim(pose, env_ids)
         self.start_yaw[env_ids] = initial
         self.previous_pose[env_ids, 2] = initial
@@ -159,8 +176,16 @@ class X2NavEnv(CHENavigationDirectEnv):
         timeout = self.episode_length_buf >= self.max_episode_length
         self.collision = torch.zeros_like(fallen)
         self.clearance = torch.full_like(distance, float("inf"))
-        if self.cfg.course == "pillar":
+        if self.cfg.course in ("pillar", "beam"):
             self.collision = pillar_contact(self.post_sensor.data.net_forces_w_history)
+        if self.cfg.course == "beam":
+            relative = d.body_pos_w - self.scene.env_origins[:, None, :]
+            head = relative[:, self.head_id]
+            self.under_beam, self.cleared, self.clearance = beam_progress(
+                self.under_beam, head, self.layout[:, 3], self.layout[:, 4],
+                relative[:, :, 0].amin(1), d.root_pos_w[:, 2])
+            upright &= self.cleared
+        elif self.cfg.course == "pillar":
             # Diagnostic only: horizontal offsets of link origins from the box.
             delta = (d.body_pos_w[:, :, :2] - self.post_xy[:, None]).abs() - POST_SIZE[0] / 2.
             self.clearance = delta.clamp_min(0.).norm(dim=-1).amin(dim=1)
@@ -176,6 +201,10 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.command_state.advance(self._effective_commands(), self.last_yaw)
         self.approach.advance(self.distance)
         self.commands_5d.copy_(self.approach.commands())
+        if self.cfg.course == "beam":
+            relative = d.root_pos_w - self.scene.env_origins
+            self.commands_5d.copy_(beam_commands(self.commands_5d, self.layout[:, 3] - relative[:, 0],
+                                                 relative[:, 1]))
         support = self.contact_sensor.data.net_forces_w[:, self.foot_sensor_ids, 2] > 10.
         foot_speed = d.body_lin_vel_w[:, self.foot_body_ids, :2].norm(dim=-1)
         slip = (foot_speed * support).sum(1) / support.sum(1).clamp_min(1)
@@ -190,4 +219,12 @@ class X2NavEnv(CHENavigationDirectEnv):
                                   held=self.stop.held.clone(), speed=speed, slip=slip,
                                   contacts=support.sum(1), waist_limit=at_limit,
                                   collision=self.collision, clearance=self.clearance)
+        if self.cfg.course == "beam":
+            height = d.root_pos_w[:, 2]
+            reward += .2 * (self.cleared & (height >= .58)).float() - .4 * (.045 - self.clearance).clamp_min(0.)
+            self.extras["nav"].update(
+                pelvis=height.clone(), head_top=d.body_pos_w[:, self.head_id, 2] + HEAD_RADIUS,
+                shoulder=d.body_pos_w[:, self.shoulders, 2].amax(dim=1),
+                torso=d.body_pos_w[:, self.chest_id, 2].clone(),
+                entered=self.under_beam.clone(), cleared=self.cleared.clone())
         return reward
