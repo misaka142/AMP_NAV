@@ -5,7 +5,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from che_lab.core.x2_nav import STATE_DIM
+from che_lab.core.x2_nav import CAMERA, STATE_DIM, ankle_brake
 
 
 class Memory(NamedTuple):
@@ -13,6 +13,7 @@ class Memory(NamedTuple):
     length: torch.Tensor
     feature: torch.Tensor
     stamp: torch.Tensor   # last accepted capture tick, -1 on reset
+    landmark: torch.Tensor  # [batch, 2] bypass sign and estimated post-to-goal distance
 
     def detach(self):
         return Memory(*(x.detach() for x in self))
@@ -24,7 +25,8 @@ class Memory(NamedTuple):
         return Memory(self.cache.masked_fill(done[:, None, None, None], 0),
                       self.length.masked_fill(done, 0),
                       self.feature.masked_fill(done[:, None], 0),
-                      self.stamp.masked_fill(done, -1))
+                      self.stamp.masked_fill(done, -1),
+                      self.landmark.masked_fill(done[:, None], 0.))
 
 
 class Gate(nn.Module):
@@ -95,7 +97,7 @@ class NavGTrXL(nn.Module):
         empty = self.log_std.new_zeros
         length = self.lags.new_zeros(batch)
         return Memory(empty(batch, len(self.layers), self.history, self.width),
-                      length, empty(batch, self.width), length - 1)
+                      length, empty(batch, self.width), length - 1, empty(batch, 2))
 
     @torch.no_grad()
     def warm_start(self, teacher):
@@ -122,7 +124,7 @@ class NavGTrXL(nn.Module):
         return Memory(torch.where(fresh[:, None, None, None], torch.stack(caches, 1), memory.cache),
                       (memory.length + fresh.long()).clamp_max(self.history),
                       torch.where(fresh[:, None], x, memory.feature),
-                      torch.where(fresh, stamp, memory.stamp))
+                      torch.where(fresh, stamp, memory.stamp), memory.landmark)
 
     def forward(self, obs, image, stamp, memory):
         obs = obs[:, :STATE_DIM]
@@ -185,7 +187,72 @@ class WalkStopStudent(NavGTrXL):
         return self.actor[1:](hidden), self.critic(fused.detach()).squeeze(-1), memory
 
 
+class CourseStudent(WalkStopStudent):
+    """Upright curriculum. Geometric visual steering prior plus a trainable GTrXL residual."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("steering", torch.zeros(256, 2))
+        ankles = torch.zeros(29)
+        ankles[[4, 10]] = 1. / .25  # X2 active action scale
+        self.register_buffer("ankles", ankles)
+        self.register_buffer("columns", torch.arange(16, 48).float() - CAMERA.cx)
+
+    @classmethod
+    @torch.no_grad()
+    def transfer(cls, base, teacher):
+        if type(base) is not WalkStopStudent:
+            raise ValueError("Start the course from a distilled WalkStopStudent")
+        model = cls().to(base.log_std.device)
+        model.load_state_dict({**model.state_dict(), **base.state_dict()})
+        model.steering.copy_(teacher[0].weight[:, 8:10])
+        return model
+
+    def observe_post(self, image, stamp, memory, front):
+        # The single upright post is visible near the top of the initial field of view.
+        # Restrict acquisition to the first four fresh frames before the robot turns.
+        z = image[:, 0, 4:10, 16:48] * CAMERA.far
+        mask = (image[:, 1, 4:10, 16:48] > .5) & (z > .75) & (z < 2.05)
+        count = mask.sum((1, 2))
+        signed = (mask * self.columns).sum((1, 2))
+        side = torch.where(signed < 0, -1., 1.)
+        # Nominal pitch projection for the upper six rows, plus camera and half-post offsets.
+        distance = 1.11 * (mask * z).sum((1, 2)) / count.clamp_min(1) + .22
+        estimate = torch.stack((side, front - distance), 1)
+        accept = ((stamp > memory.stamp) & (memory.length < 4)
+                  & (memory.landmark[:, 0] == 0) & (count >= 15))
+        return torch.where(accept[:, None], estimate, memory.landmark)
+
+    def forward(self, obs, image, stamp, memory):
+        state = obs[:, :STATE_DIM]
+        dx, dy = (obs[:, 94:95] * obs[:, 95:97]).unbind(1)
+        sn, cs = obs[:, 101], 1. + obs[:, 102]
+        front = cs * dx - sn * dy
+        if image is not None:
+            landmark = self.observe_post(image, stamp, memory, front)
+            memory = self.remember(state, image, stamp, memory)._replace(landmark=landmark)
+        side, offset = memory.landmark.unbind(1)
+        # Keep lateral clearance until the pelvis passes the observed face. Then
+        # blend back towards the actual goal over 0.6 m of odometry.
+        bypass = side * ((front - offset + .90) / .60).clamp(0., 1.)
+        forward = front - (offset - .85).clamp_min(0.) * bypass.abs()
+        cross = sn * dx + cs * dy + .90 * bypass
+        x, y = cs * forward + sn * cross, cs * cross - sn * forward
+        gate = ((x - .30) / .60).clamp(0., 1.)
+        turn = (y / x.clamp_min(.8)).clamp(-.48, .48) * gate
+        lateral = (y * .45).clamp(-.18, .18) * gate
+        heading = torch.stack((-.25 * turn, torch.zeros_like(turn)), 1)
+        fast = torch.cat((obs[:, :94], heading, self.basis(state)), 1)
+        fused = torch.cat((state, memory.feature), 1)
+        steer = F.linear(torch.stack((lateral, 1.1 * turn), 1), self.steering)
+        hidden = self.actor[0](fast) + steer + .02 * self.adaptation(fused)
+        action = self.actor[1:](hidden) + ankle_brake(state)[:, None] * self.ankles
+        return action, self.critic(fused.detach()).squeeze(-1), memory
+
+
 def navigation_model(saved=None):
+    if saved is not None and "steering" in saved["model"]:
+        return CourseStudent()
     if saved is not None and "centers" not in saved["model"]:
         return NavGTrXL()
     return WalkStopStudent()

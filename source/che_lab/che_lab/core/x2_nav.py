@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -16,6 +17,37 @@ VISION_PERIOD = 5
 BODY_DIM = 94
 STATE_DIM = BODY_DIM + 3 + 3 + 1
 GOAL_RADIUS = .28
+POST_SIZE = (.30, .30, 1.60)
+
+
+def course_layout(course, n, seed):
+    """Independent of sensor noise, one reproducible row per stream (goal x/y, yaw, post x/y)."""
+    rng = np.random.default_rng(seed)
+    layout = np.zeros((n, 5), dtype=np.float32)
+    layout[:, 0] = 3.
+    if course == "turn":
+        layout[:, :3] = rng.uniform([2.4, -.65, -.14], [3.8, .65, .14], (n, 3))
+    elif course == "pillar":
+        layout[:, 0] = 4.2
+        layout[:, 3] = rng.uniform(1.65, 1.85, n)
+        layout[:, 4] = rng.uniform(.08, .15, n) * np.where(np.arange(n) % 2, -1., 1.)
+    elif course != "straight":
+        raise ValueError(f"Unknown course {course}")
+    return layout
+
+
+def pillar_contact(history):
+    """Nonzero pillar reaction on any physics substep, including transient impacts."""
+    return history.abs().flatten(1).amax(dim=1) > 0.
+
+
+def ankle_brake(state):
+    """Extra ankle pitch target in radians, gated by signed longitudinal error."""
+    remaining = state[:, 94] * state[:, 95]
+    near = ((.28 - remaining) / .18).clamp(0., 1.)
+    # g_x is the forward tilt sine, omega_y is stored with a 1/4 scale.
+    feedback = .9 * (state[:, 3] - .10) + .2 * 4 * state[:, 1]
+    return near * feedback.clamp(0., .12)
 
 
 @dataclass(frozen=True)

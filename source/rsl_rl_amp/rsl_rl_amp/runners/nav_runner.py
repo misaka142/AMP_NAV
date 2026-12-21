@@ -11,7 +11,7 @@ from che_lab.core.nav_teacher import TEACHER_SHA, load_teacher
 from che_lab.core.x2_amp import X2MotionDataset
 from che_lab.core.x2_nav import CAMERA, DT, TASK, VISION_PERIOD, applied_action
 from rsl_rl_amp.algorithms.nav_learning import NavPPO, imitate
-from rsl_rl_amp.modules.nav_gtrxl import navigation_model
+from rsl_rl_amp.modules.nav_gtrxl import CourseStudent, navigation_model
 from rsl_rl_amp.storage.nav_sequence import Recorder
 
 
@@ -35,6 +35,8 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
     alive = torch.ones(n, dtype=torch.bool, device=env.device)
     start = env.common_step_counter
     frames = []
+    layouts = env.layout.cpu().tolist() if hasattr(env, "layout") else None
+    decisions = []
     for t in range(env.max_episode_length):
         tick = env.common_step_counter
         image = recorder.record(obs, tick)
@@ -44,6 +46,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
             action = teacher(teacher_obs)
         else:
             action, _, memory = model(obs["policy"], image, obs["stamp"], memory)
+            decisions.append(memory.landmark[:, 0].clone())
         action = applied_action(action, env.active_action_scale)
         if video and t % VISION_PERIOD == 0 and alive[0]:
             frames.append(env.render().copy())
@@ -53,7 +56,9 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
         recorder.finish_step(done)
         m = info["nav"]
         metrics.append(torch.stack([alive, m["success"], m["fallen"], m["distance"], m["speed"],
-                                    m["slip"], m["contacts"], m["waist_limit"], m["held"]], 1))
+                                    m["slip"], m["contacts"], m["waist_limit"], m["held"],
+                                    m.get("collision", torch.zeros_like(alive)),
+                                    m.get("clearance", torch.full_like(m["distance"], float("inf")))], 1))
         alive = alive & ~done
         if not teaching:
             memory = memory.reset(done)
@@ -64,11 +69,12 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
     actions = torch.stack(labels)
     data = torch.stack(metrics)
     lengths = data[:, :, 0].sum(0).long()
+    sides = torch.stack(decisions).cpu() if decisions else None
     rows = []
     for i, length in enumerate(lengths.tolist()):
         episode = data[:length, i].cpu()
         final = episode[-1]
-        status = "success" if final[1] else "fall" if final[2] else "timeout"
+        status = "collision" if final[9] else "success" if final[1] else "fall" if final[2] else "timeout"
         stamps = seq.stamp[:length, i]
         age = torch.arange(length, device=stamps.device) + start - stamps
         valid = (stamps >= 0) & (age >= 0) & (age <= 2 * VISION_PERIOD)
@@ -80,6 +86,11 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
                          held_s=round(float(final[8]) * DT, 3), peak_mps=peak, mean_slip=slip,
                          contacts=float(episode[:, 6].mean()), waist_limit=float(episode[:, 7].mean()),
                          camera_coverage=coverage, accepted=accepted))
+        if layouts is not None:
+            gx, gy, yaw, px, py = layouts[i]
+            rows[-1].update(goal_x=gx, goal_y=gy, start_yaw=yaw, post_x=px, post_y=py,
+                            bypass=int(sides[length-1, i]) if sides is not None else 0,
+                            min_link_origin_gap_m=float(episode[:, 10].min()) if px else "")
     write_csv(output / f"{name}_episodes.csv", rows)
     print(f"[{name}] successes={sum(r['status']=='success' for r in rows)}/{n} "
           f"accepted={sum(r['accepted'] for r in rows)} example={rows[0]}", flush=True)
@@ -120,6 +131,7 @@ def run_navigation(env, cfg, args, directory):
     stage = args.nav_stage
     spec = env.robot_spec
     meta = dict(task=TASK, stage=stage, seed=cfg.seed, teacher_sha=TEACHER_SHA,
+                course=env.cfg.course, blind=env.cfg.blind,
                 camera=asdict(CAMERA), padded_intrinsics=CAMERA.letterbox()[2],
                 joints=spec.active_joint_names, action_scale=spec.active_action_scale.tolist(),
                 default_position=spec.default_active_pos.tolist(), control_dt=DT, depth_period=VISION_PERIOD,
@@ -131,15 +143,20 @@ def run_navigation(env, cfg, args, directory):
         if saved["meta"]["task"] != TASK:
             raise ValueError("Expected a navigation student checkpoint")
     model = navigation_model(saved).to(env.device)
-    meta.update(model_type=type(model).__name__, state_dim=env.cfg.observation_space)
-    (out / "navigation.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     if saved:
         model.load_state_dict(saved["model"])
     if stage in ("ppo", "eval") and saved is None:
         raise ValueError("Use --resume_ckpt with a distilled navigation checkpoint")
+    upgrade = env.cfg.course != "straight" and not isinstance(model, CourseStudent)
+    if stage != "eval":
+        teacher, snapshot = load_teacher(args.teacher_ckpt, env.device)
+        if upgrade:
+            model = CourseStudent.transfer(model, teacher)
+            meta.update(source_iteration=saved["iteration"], source_stage=saved["meta"]["stage"])
+    meta.update(model_type=type(model).__name__, state_dim=env.cfg.observation_space)
+    (out / "navigation.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     if stage == "eval":
         return episodes(env, out, model=model.eval(), video=args.nav_video)
-    teacher, snapshot = load_teacher(args.teacher_ckpt, env.device)
     bank = X2MotionDataset(cfg.amp_data, env, device=env.device)
     if bank.observation_dim != 261 or len(bank.motion_files) != 38:
         raise ValueError("V4 / AMP layout mismatch")
@@ -149,7 +166,7 @@ def run_navigation(env, cfg, args, directory):
             model.fit_course(teacher, sequence.state, commands, lengths)
         optimizer = torch.optim.Adam(model.parameters(), lr=cfg.algorithm.learning_rate)
     else:
-        if saved["meta"]["stage"] == "bc":
+        if saved["meta"]["stage"] == "bc" or upgrade:
             # Set exploration only at the BC -> PPO transition, never on resume.
             with torch.no_grad():
                 model.log_std.fill_(math.log(cfg.policy.init_noise_std))
@@ -157,7 +174,7 @@ def run_navigation(env, cfg, args, directory):
         optimizer = rl.opt
 
     offset = 0
-    if saved and saved["meta"]["stage"] == stage:
+    if saved and saved["meta"]["stage"] == stage and not upgrade:
         optimizer.load_state_dict(saved["optimizer"])
         offset = saved["iteration"]
         if stage == "ppo":

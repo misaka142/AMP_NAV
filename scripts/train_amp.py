@@ -27,6 +27,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--task", type=str, default="CHE-G1-AMP-Vel-v0", help="Registered CHE Gym task ID.")
     parser.add_argument("--num_envs", type=int, help="Parallel environments (64 for head depth, otherwise 4096).")
     parser.add_argument("--nav_stage", choices=("bc", "ppo", "eval"), default="bc")
+    parser.add_argument("--nav_course", choices=("straight", "turn", "pillar"), default="straight")
+    parser.add_argument("--nav_blind", action="store_true", help="Eval only: mask depth to test visual dependence")
     parser.add_argument("--teacher_ckpt", help="Pinned X2 Posture-v2 2500 checkpoint")
     parser.add_argument("--nav_video", action="store_true", help="Record environment zero at 10 Hz")
     parser.add_argument("--brake_at", type=float, default=.62, help="Teacher braking distance in meters")
@@ -45,6 +47,10 @@ def main() -> None:
     navigation = args_cli.task == "CHE-X2-Nav-GTrXL-v0"
     if navigation and not args_cli.enable_cameras:
         parser.error("X2 GTrXL requires --enable_cameras")
+    if navigation and args_cli.nav_stage == "bc" and args_cli.nav_course != "straight":
+        parser.error("Distill the straight course first, then use PPO for steering")
+    if args_cli.nav_blind and (not navigation or args_cli.nav_stage != "eval"):
+        parser.error("Use --nav_blind only in navigation evaluation")
     if args_cli.num_envs is None:
         args_cli.num_envs = 64 if navigation else 4096
     if args_cli.num_envs < 1:
@@ -90,11 +96,13 @@ def main() -> None:
     if navigation:
         from rsl_rl_amp.runners.nav_runner import run_navigation
         env_cfg.brake_at = args_cli.brake_at
+        env_cfg.course = args_cli.nav_course
+        env_cfg.blind = args_cli.nav_blind
         if args_cli.nav_video:
             env_cfg.viewer.origin_type = "env"
             env_cfg.viewer.env_index = 0
-            env_cfg.viewer.eye = (1.5, -4., 1.45)
-            env_cfg.viewer.lookat = (1.5, 0., .65)
+            env_cfg.viewer.eye = (2., -4.8, 3.4)
+            env_cfg.viewer.lookat = (2., 0., .65)
             env_cfg.viewer.resolution = (960, 544)
         env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.nav_video else None)
         try:

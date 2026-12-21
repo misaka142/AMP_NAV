@@ -1,14 +1,15 @@
 """First X2 navigation course. Keep teacher commands outside the student's input."""
 import torch
 from isaaclab import sim as sim_utils
-from isaaclab.sensors import TiledCamera, TiledCameraCfg
+from isaaclab.assets import RigidObject, RigidObjectCfg
+from isaaclab.sensors import ContactSensor, ContactSensorCfg, TiledCamera, TiledCameraCfg
 from isaaclab.utils import configclass
 
 from che_lab.core.obs_builder import build_obs_torch
 from che_lab.core.perception import quat_wxyz_to_yaw_torch
 from che_lab.core.x2_nav import (
     CAMERA, DT, GOAL_RADIUS, STATE_DIM, VISION_PERIOD, Approach, DepthStream, StopMeter, student_state,
-    with_course_heading,
+    POST_SIZE, course_layout, pillar_contact, with_course_heading,
 )
 from .direct_nav_env import CHENavigationDirectEnv, CHENavigationEnvCfg
 
@@ -27,6 +28,8 @@ class X2NavCfg(CHENavigationEnvCfg):
     depth_dropout: float = .03
     depth_holes: float = .015
     brake_at: float = .62
+    course: str = "straight"
+    blind: bool = False
     head_camera: TiledCameraCfg = TiledCameraCfg(
         prim_path="/World/envs/env_.*/Robot/head_pitch_link/DepthCamera",
         offset=TiledCameraCfg.OffsetCfg(pos=CAMERA.position, rot=CAMERA.rotation, convention="world"),
@@ -49,6 +52,19 @@ class X2NavEnv(CHENavigationDirectEnv):
     def _setup_task_sensors(self):
         self.camera = TiledCamera(self.cfg.head_camera)
         self.scene.sensors["head_depth"] = self.camera
+        if self.cfg.course == "pillar":
+            path = "/World/envs/env_.*/Pillar"
+            self.post = RigidObject(RigidObjectCfg(
+                prim_path=path,
+                spawn=sim_utils.CuboidCfg(
+                    size=POST_SIZE, activate_contact_sensors=True,
+                    rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True, disable_gravity=True),
+                    collision_props=sim_utils.CollisionPropertiesCfg(),
+                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(.88, .32, .12))),
+                init_state=RigidObjectCfg.InitialStateCfg(pos=(1.75, .1, .81))))
+            self.scene.rigid_objects["post"] = self.post
+            self.post_sensor = ContactSensor(ContactSensorCfg(prim_path=path, history_length=self.cfg.decimation))
+            self.scene.sensors["post_contact"] = self.post_sensor
 
     def __init__(self, cfg, **kwargs):
         super().__init__(cfg, **kwargs)
@@ -60,6 +76,8 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.previous_pose = torch.zeros(self.num_envs, 3, device=self.device)
         self.last_yaw = torch.zeros(self.num_envs, device=self.device)
         self.start_yaw = torch.zeros_like(self.last_yaw)
+        self.layout = torch.as_tensor(course_layout(cfg.course, self.num_envs, cfg.seed), device=self.device)
+        self.post_xy = self.scene.env_origins[:, :2] + self.layout[:, 3:5]
         self._observed_tick = -1
 
     def _reset_idx(self, env_ids):
@@ -72,13 +90,23 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.approach.reset(env_ids)
         self.commands_5d[env_ids] = self.approach.commands()[env_ids]
         self.previous_pose[env_ids, :2] = self.scene.env_origins[env_ids, :2]
-        initial = quat_wxyz_to_yaw_torch(self.robot.data.default_root_state[env_ids, 3:7])
+        initial = self.layout[env_ids, 2]
+        if self.cfg.course == "turn":
+            root = self.robot.data.default_root_state[env_ids, :7].clone()
+            root[:, :3] += self.scene.env_origins[env_ids]
+            root[:, 3], root[:, 6] = (.5 * initial).cos(), (.5 * initial).sin()
+            self.robot.write_root_pose_to_sim(root, env_ids)
+            self.command_state.reset(env_ids, initial, .635)
+        if self.cfg.course == "pillar":
+            pose = self.post.data.default_root_state[env_ids, :7].clone()
+            pose[:, :2] = self.post_xy[env_ids]
+            self.post.write_root_pose_to_sim(pose, env_ids)
         self.start_yaw[env_ids] = initial
         self.previous_pose[env_ids, 2] = initial
         self.last_yaw[env_ids] = initial
         self.goal_xy_w[env_ids] = self.scene.env_origins[env_ids, :2]
-        self.goal_xy_w[env_ids] += 3. * torch.stack((initial.cos(), initial.sin()), 1)
-        self.prev_goal_dist[env_ids] = 3.
+        self.goal_xy_w[env_ids] += self.layout[env_ids, :2]
+        self.prev_goal_dist[env_ids] = self.layout[env_ids, :2].norm(dim=1)
         self._observed_tick = -1
 
     def teacher_observation(self):
@@ -98,6 +126,8 @@ class X2NavEnv(CHENavigationDirectEnv):
         capture = None
         if tick % VISION_PERIOD == 0:
             capture = self.camera.data.output["distance_to_image_plane"].squeeze(-1)
+            if self.cfg.blind:
+                capture = torch.zeros_like(capture)
         old_stamp = self.stream.stamp.clone()
         age = self.stream.update(tick, capture)
         pose = torch.cat((d.root_pos_w[:, :2], quat_wxyz_to_yaw_torch(d.root_quat_w)[:, None]), 1)
@@ -127,10 +157,17 @@ class X2NavEnv(CHENavigationDirectEnv):
         rate = torch.atan2(delta.sin(), delta.cos()) / self.step_dt
         upright = (d.projected_gravity_b[:, 2] < -.95) & (d.root_pos_w[:, 2] >= .58)
         timeout = self.episode_length_buf >= self.max_episode_length
+        self.collision = torch.zeros_like(fallen)
+        self.clearance = torch.full_like(distance, float("inf"))
+        if self.cfg.course == "pillar":
+            self.collision = pillar_contact(self.post_sensor.data.net_forces_w_history)
+            # Diagnostic only: horizontal offsets of link origins from the box.
+            delta = (d.body_pos_w[:, :, :2] - self.post_xy[:, None]).abs() - POST_SIZE[0] / 2.
+            self.clearance = delta.clamp_min(0.).norm(dim=-1).amin(dim=1)
         self.stopped, self.success = self.stop.update(distance, d.root_lin_vel_w[:, :2], rate, upright,
-                                                       fallen | timeout)
+                                                       fallen | timeout | self.collision)
         self.fallen, self.distance = fallen, distance
-        return fallen | self.success, timeout
+        return fallen | self.collision | self.success, timeout
 
     def _get_rewards(self):
         d = self.robot.data
@@ -148,8 +185,9 @@ class X2NavEnv(CHENavigationDirectEnv):
         at_limit = ((waist_limit[:, 0] >= .349) | (waist_limit[:, 1] >= .239) | (waist_limit[:, 2] >= .313))
         reward = (2. * progress + self.stopped.float() - .3 * slip - .02 * smooth
                   - .4 * (self.distance <= GOAL_RADIUS) * speed - .05 * at_limit
-                  - 5. * self.fallen + 10. * self.success)
+                  - 5. * self.fallen - 8. * self.collision + 10. * self.success)
         self.extras["nav"] = dict(success=self.success, fallen=self.fallen, distance=self.distance,
                                   held=self.stop.held.clone(), speed=speed, slip=slip,
-                                  contacts=support.sum(1), waist_limit=at_limit)
+                                  contacts=support.sum(1), waist_limit=at_limit,
+                                  collision=self.collision, clearance=self.clearance)
         return reward
