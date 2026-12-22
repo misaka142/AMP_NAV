@@ -45,6 +45,14 @@ def pillar_contact(history):
     return history.abs().flatten(1).amax(dim=1) > 0.
 
 
+def course_steering(x, y, sin_yaw):
+    """Blend goal tracking into start-heading feedback as the robot brakes."""
+    gate = ((x - .30) / .60).clamp(0., 1.)
+    turn = (y / x.clamp_min(.8)).clamp(-.48, .48) * gate - .35 * (1. - gate) * sin_yaw
+    lateral = (y * .45).clamp(-.18, .18) * gate
+    return lateral, turn
+
+
 def ankle_brake(state):
     """Extra ankle pitch target in radians, gated by signed longitudinal error."""
     remaining = state[:, 94] * state[:, 95]

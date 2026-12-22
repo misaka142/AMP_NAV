@@ -5,7 +5,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from che_lab.core.x2_nav import CAMERA, STATE_DIM, ankle_brake
+from che_lab.core.x2_nav import CAMERA, STATE_DIM, ankle_brake, course_steering
 from che_lab.core.x2_beam import BEAM_ID, LOW_HEIGHT, LOW_SPEED, beam_fraction, beam_view
 
 
@@ -245,9 +245,7 @@ class CourseStudent(WalkStopStudent):
         forward = front - (offset - .85).clamp_min(0.) * bypass.abs()
         cross = sn * dx + cs * dy + .90 * bypass + self.right_margin * bypass.clamp_max(0.)
         x, y = cs * forward + sn * cross, cs * cross - sn * forward
-        gate = ((x - .30) / .60).clamp(0., 1.)
-        turn = (y / x.clamp_min(.8)).clamp(-.48, .48) * gate
-        lateral = (y * .45).clamp(-.18, .18) * gate
+        lateral, turn = course_steering(x, y, sn)
         heading = torch.stack((-.25 * turn, torch.zeros_like(turn)), 1)
         if hasattr(self, "duck_projection"):
             # Front is reconstructed from the goal and odometry, offset from depth.

@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 for pkg in ("che_lab", "beyondAMP", "rsl_rl_amp"):
     sys.path.insert(0, str(ROOT / "source" / pkg))
 
-from che_lab.core.x2_nav import course_layout, depth_channels, ankle_brake, pillar_contact
+from che_lab.core.x2_nav import course_layout, course_steering, depth_channels, ankle_brake, pillar_contact
 from rsl_rl_amp.modules.nav_gtrxl import CourseStudent, WalkStopStudent, navigation_model, mlp
 
 
@@ -34,6 +34,18 @@ def test_ankle_balance_is_bounded_and_local():
     x[:, 95] = 1
     corr = ankle_brake(x)
     torch.testing.assert_close(corr, torch.tensor([0., .098, .12, 0., 0.]))
+
+
+def test_braking_restores_heading_without_chasing_the_goal_behind():
+    x = torch.tensor([-.08, .10, .20, .60, 1.2, 1.2])
+    y = torch.tensor([.01, -.01, .1, 0., .12, .12])
+    sn = torch.tensor([-.6, .6, 0., .6, -.6, .6])
+    lateral, turn = course_steering(x, y, sn)
+    assert turn[0] > 0 and turn[1] < 0 and turn[2] == 0
+    torch.testing.assert_close(turn[3], .5 * turn[1])
+    torch.testing.assert_close(lateral[:4], torch.zeros(4))
+    torch.testing.assert_close(turn[4:], torch.tensor([.1, .1]))
+    torch.testing.assert_close(lateral[4:], torch.tensor([.054, .054]))
 
 
 def test_substep_contact_terminates_even_when_last_force_is_zero():
