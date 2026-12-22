@@ -280,7 +280,8 @@ class CourseStudent(WalkStopStudent):
         if hasattr(self, "duck_projection"):
             crouch = (.64 - (.64 - LOW_HEIGHT) * blend <= .52).float()
             hidden = hidden + F.linear(torch.stack((blend, crouch), 1), self.duck_projection)
-        brake = ankle_brake(state)[:, None]
+        stale = ((state[:, 100] < 0.) | (state[:, 100] > .45)) if robust else None
+        brake = ankle_brake(state, stale)[:, None]
         if hasattr(self, "door_projection"):
             if not robust:
                 yaw = torch.atan2(sn, cs) - memory.landmark[:, 2]
@@ -295,9 +296,9 @@ class CourseStudent(WalkStopStudent):
             active = ((remaining + 2.05) / .40).clamp(0., 1.) * (kind == DOOR_ID).float()
             body = F.linear(obs[:, :94], self.actor[0].weight[:, :94], self.actor[0].bias)
             hidden = torch.lerp(hidden, body + F.linear(features, self.door_projection), active[:, None])
-            brake = brake * (1. - active[:, None])
+            moving = active if not robust else active * (~stale).float()
+            brake = brake * (1. - moving[:, None])
         if robust:
-            stale = (state[:, 100] < 0.) | (state[:, 100] > .45)
             # Reuse the learned standing response if the stream stops.
             standing = torch.cat((obs[:, :94], torch.zeros_like(heading),
                                   self.basis(torch.zeros_like(state))), 1)

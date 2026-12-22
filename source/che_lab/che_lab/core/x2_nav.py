@@ -88,10 +88,12 @@ def course_steering(x, y, sin_yaw):
     return lateral, turn
 
 
-def ankle_brake(state):
+def ankle_brake(state, stop=None):
     """Extra ankle pitch target in radians, gated by signed longitudinal error."""
     remaining = state[:, 94] * state[:, 95]
     near = ((.28 - remaining) / .18).clamp(0., 1.)
+    if stop is not None:
+        near = torch.where(stop, 1., near)
     # g_x is the forward tilt sine, omega_y is stored with a 1/4 scale.
     feedback = .9 * (state[:, 3] - .10) + .2 * 4 * state[:, 1]
     return near * feedback.clamp(0., .12)

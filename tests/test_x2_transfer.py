@@ -103,3 +103,17 @@ def test_keep_door_estimate_when_turning_sideways():
     memory.landmark[0] = torch.tensor([3.,4.,0.,.07])
     mark = net.observe_landmark(obs, depth_channels(z), torch.tensor([5]), memory, obs[:,94])
     torch.testing.assert_close(mark, memory.landmark)
+
+
+def test_stale_depth_uses_ankle_feedback_even_far_from_goal():
+    net = nav.RobustStudent()
+    state = torch.zeros(2,103)
+    state[:,3] = .22
+    state[:,95] = 1.
+    state[:,100] = .8
+    state[0,94] = 15.
+    memory = net.initial(2)
+    with torch.no_grad():
+        net.adaptation.weight.zero_()
+        action = net(state, None, memory.stamp, memory)[0]
+    torch.testing.assert_close(action[0], action[1])
