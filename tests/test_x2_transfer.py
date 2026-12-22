@@ -117,3 +117,6 @@ def test_stale_depth_uses_ankle_feedback_even_far_from_goal():
         net.adaptation.weight.zero_()
         action = net(state, None, memory.stamp, memory)[0]
     torch.testing.assert_close(action[0], action[1])
+    # A sudden stop at walking speed can exceed the usual 0.12 rad correction.
+    state[:,3] = .32
+    assert nav.ankle_brake(state, torch.tensor([True,False]))[0] > .12
