@@ -17,7 +17,8 @@ from che_lab.core.x2_nav import CAMERA, DT, TASK, VISION_PERIOD, applied_action
 from rsl_rl_amp.algorithms.nav_learning import NavPPO, PREVIEW_STEPS, PREVIEW_WEIGHT, imitate, initialize_goal
 from rsl_rl_amp.algorithms.nav_calibration import fit_reference, reference_samples
 from rsl_rl_amp.modules.nav_gtrxl import (
-    BeamStudent, CorridorStudent, CourseStudent, DoorStudent, EndToEndStudent, RobustStudent, navigation_model,
+    BeamStudent, CorridorStudent, CourseStudent, DoorStudent, EndToEndStudent, GoalVisualStudent, RobustStudent,
+    navigation_model,
 )
 from rsl_rl_amp.storage.nav_sequence import Recorder
 
@@ -352,6 +353,14 @@ def run_navigation(env, cfg, args, directory):
     if stage in ("ppo", "eval") and saved is None:
         raise ValueError("Use --resume_ckpt with a distilled navigation checkpoint")
     learned = isinstance(model, EndToEndStudent)
+    adaptive = getattr(env, "adaptive", None)
+    if adaptive:
+        if not isinstance(model, GoalVisualStudent) or not env.cfg.estimated_state or env.cfg.truth_steps:
+            raise ValueError("Adaptive PPO requires a sensor-only GoalVisualStudent")
+        if saved["meta"].get("push_profile") == "adaptive" and "adaptive_state" not in saved:
+            raise ValueError("Missing adaptive checkpoint state")
+        meta.update(bc_schedule="success_only_20_10_0", recovery_seconds=2.,
+                    adaptive_counts=adaptive.group.bincount().tolist())
     if (distill or getattr(args, "end_to_end", False)) and not learned:
         raise ValueError("Expected an EndToEndStudent checkpoint. Pass the old teacher via --nav_expert")
     if learned:
@@ -444,7 +453,9 @@ def run_navigation(env, cfg, args, directory):
             # Set exploration only at the BC -> PPO transition, never on resume.
             with torch.no_grad():
                 model.log_std.fill_(math.log(cfg.policy.init_noise_std))
-        rl = NavPPO(env, model, bank, snapshot, cfg)
+        rl = NavPPO(env, model, bank, snapshot, cfg, adaptive_state=saved.get("adaptive_state"))
+        if adaptive:
+            meta.update(bc_horizon=rl.bc_horizon)
         optimizer = rl.opt
 
     offset = 0
@@ -499,13 +510,15 @@ def run_navigation(env, cfg, args, directory):
         iteration = offset + i
         records.append(dict(iteration=iteration, **stats))
         print(f"[nav/{stage}] {records[-1]}", flush=True)
-        if i == cfg.max_iterations or iteration % cfg.save_interval == 0:
+        if i == cfg.max_iterations or iteration % cfg.save_interval == 0 or (adaptive and i == 1):
             write_csv(out / "training.csv", records)
             state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(), iteration=iteration, meta=meta)
             if distill:
                 state.update(preview=preview.state_dict())
             if stage == "ppo":
                 state.update(disc=rl.disc.state_dict(), disc_optimizer=rl.disc_opt.state_dict())
+                if adaptive:
+                    state["adaptive_state"] = rl.adaptive_state()
                 if rl.asymmetric:
                     state.update(asymmetric_value=rl.value.state_dict(), estimator_iteration=rl.completed,
                                  last_truth_weight=rl.alpha)
@@ -513,6 +526,7 @@ def run_navigation(env, cfg, args, directory):
             pending = target_file.with_suffix(".pt.tmp")
             torch.save(state, pending)
             pending.replace(target_file)
+            del state
             if distill:
                 folder = out / f"check_{iteration}"
                 folder.mkdir(exist_ok=True)
@@ -529,4 +543,8 @@ def run_navigation(env, cfg, args, directory):
         print(f"[nav/selected] {choice}", flush=True)
     if getattr(env, "perturb", None) is not None:
         env.perturb.measurement_gain = 1.
+    if adaptive:
+        # Independent fixed-profile evaluation uses a separate seed and a smaller batch.
+        print("[nav/ppo] adaptive course complete; evaluate with a fixed push profile", flush=True)
+        return records
     return episodes(env, out, model=model.eval(), video=args.nav_video)

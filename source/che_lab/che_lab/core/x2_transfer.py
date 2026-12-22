@@ -119,7 +119,7 @@ class ImpactPlan:
 
     @property
     def count(self):
-        return 2 if self.interval else 1
+        return 2 if self.interval else int(self.delay > 0)
 
 
 def sample_impacts(profile, seed, episode=0):
@@ -150,6 +150,8 @@ def sample_impacts(profile, seed, episode=0):
 
 class ImpactSchedule:
     """Shared by IsaacLab and MuJoCo. Only the first impact needs a low stance."""
+    recovery_ticks = round(1. / DT)
+
     def __init__(self, profile, n, device, seed):
         self.profile, self.seed = profile, seed
         self.episodes = [0] * n
@@ -168,12 +170,15 @@ class ImpactSchedule:
     def fired(self):
         return self.count > 0
 
+    def _plan(self, i):
+        return sample_impacts(self.profile, self.seed+i, self.episodes[i])
+
     def reset(self, ids):
         if not len(ids):
             return
         plans = []
         for i in ids.tolist():
-            p = sample_impacts(self.profile, self.seed+i, self.episodes[i])
+            p = self._plan(i)
             self.episodes[i] += 1
             self.plans[i] = p
             plans.append(p)
@@ -182,11 +187,14 @@ class ImpactSchedule:
         for field in (self.count, self.age, self.since, self.velocity, self.streak, self.origin, self.credited):
             field[ids] = 0
 
-    def step(self, height):
+    def step(self, height, at_beam=None):
         self.age = torch.where(height <= .51, self.age + 1, 0)
         self.since += self.fired.long()
         delay, interval = self.timing.unbind(1)
-        first = (self.count == 0) & (delay > 0) & (self.age >= delay)
+        ready = self.age >= delay
+        if at_beam is not None:
+            ready |= at_beam
+        first = (self.count == 0) & (delay > 0) & ready
         second = (self.count == 1) & (interval > 0) & (self.since >= interval)
         trigger = first | second
         self.velocity = torch.where(second[:, None], self.vectors[:, 1], self.vectors[:, 0])
@@ -201,10 +209,123 @@ class ImpactSchedule:
         self.streak = torch.where(stable & self.fired, torch.where(hit, 1, self.streak + 1), 0)
         last = self.count == (1 + (self.timing[:, 1] > 0).long())
         advance = (self.origin - distance >= .20) & (self.streak >= RECOVERY_TICKS)
-        bonus = last & advance & ~self.credited & (self.since >= round(1./DT) - 1)
+        bonus = last & advance & ~self.credited & (self.since >= self.recovery_ticks - 1)
         self.credited |= bonus
-        unstable = self.fired & (self.since < round(1./DT)) & ~stable
+        unstable = self.fired & (self.since < self.recovery_ticks) & ~stable
         return 2. * bonus.float() - .10 * unstable.float()
+
+
+def lateral_risk(com_y, velocity_y, height, foot_y, support):
+    """Lateral capture-point miss in the beam frame, in metres. Reward only."""
+    cp = com_y + velocity_y * (height.clamp(.2, 1.2) / 9.81).sqrt()
+    lo = foot_y.masked_fill(~support, torch.inf).amin(1)
+    hi = foot_y.masked_fill(~support, -torch.inf).amax(1)
+    outside = (torch.maximum(lo - cp, cp - hi) - .045).clamp(0., .35)
+    return torch.where(support.any(1), outside, .35)
+
+
+class AdaptiveImpacts(ImpactSchedule):
+    """Independent curricula for three push families, plus paired clean lanes."""
+    names = ("lateral", "diagonal", "repeat", "beam", "open")
+    recovery_ticks = round(2. / DT)
+    ranges = ((.18, .30), (.30, .42), (.42, .55), (.55, .67), (.55, .67))
+
+    def __init__(self, n, device, seed):
+        super().__init__("adaptive", n, device, seed)
+        if n < 10:
+            raise ValueError("Adaptive PPO needs at least ten streams")
+        clean, other = round(n / 10), round(n / 5)
+        counts = [n-2*(clean+other), other, other, clean, clean]
+        groups = np.repeat(np.arange(5), counts)
+        np.random.default_rng(seed + 801).shuffle(groups)
+        self.groups = groups.tolist()
+        self.group = torch.as_tensor(groups, device=device)
+        self.levels = [1, 1, 1]
+        self.target_level = (self.group < 3).long()
+        self.active = torch.zeros_like(self.group)
+        self.assigned = [0] * n
+        self.window = torch.zeros((3, 2), device=device, dtype=torch.long)
+        self.totals = torch.zeros((5, 2), device=device, dtype=torch.long)
+
+    def layout(self):
+        # Match the goal distribution and the head guard in both clean lanes.
+        rng = np.random.default_rng(self.seed + 802)
+        n = len(self.groups)
+        layout = np.zeros((n, 5), dtype=np.float32)
+        layout[:, 0] = 3.65
+        turn = rng.random(n) < .6
+        layout[turn, :3] = rng.uniform([3.4, -.20, -.035], [3.8, .20, .035], (turn.sum(), 3))
+        layout[:, 3:] = rng.uniform([1.60, 1.15], [1.86, 1.18], (n, 2))
+        groups = np.asarray(self.groups)
+        layout[groups == 4] = layout[groups == 3]
+        return layout
+
+    def _plan(self, i):
+        g = self.groups[i]
+        kind = self.names[g]
+        if g >= 3:
+            return ImpactPlan(kind, (0., 0.), 0)
+        episode = self.episodes[i]
+        rng = np.random.default_rng([self.seed+i, episode, 803])
+        # Hold out one in ten training episodes at a harder level. No promotion credit.
+        level = self.levels[g]
+        if (i + episode) % 10 == 0:
+            level = 4 if level < 4 else 5
+        self.assigned[i] = level
+        side = 1. if (i + episode + i//10 + episode//10) % 2 else -1.
+        delay = int(rng.integers(12, 33))
+        speed = rng.uniform(*self.ranges[level-1])
+        if g == 1:
+            angle = rng.uniform(.35, .80)
+            first = (float(speed*np.cos(angle)), float(side*speed*np.sin(angle)))
+        else:
+            first = (0., float(side*speed*(.70 if g == 2 and level < 5 else 1.)))
+        if g != 2 and level < 5:
+            return ImpactPlan(kind, first, delay)
+        angle = rng.uniform(.50, 1.05)
+        v = rng.uniform(*self.ranges[level-1]) * .70
+        second = (float(v*np.cos(angle)), float(rng.choice([-1., 1.])*v*np.sin(angle)))
+        return ImpactPlan(kind, first, delay, second, int(rng.integers(18, 37)))
+
+    def reset(self, ids):
+        super().reset(ids)
+        if len(ids):
+            self.active[ids] = self.active.new_tensor([self.assigned[i] for i in ids.tolist()])
+
+    def observe(self, done, success, recovered, levels):
+        # IsaacLab resets completed lanes before returning. Use the pre-reset levels.
+        strict = done & success & (recovered | (self.group >= 3))
+        stats = torch.stack((done, strict), 1).long()
+        self.totals.index_add_(0, self.group, stats)
+        focus = (levels == self.target_level) & (self.group < 3)
+        self.window.index_add_(0, self.group.clamp_max(2), stats * focus[:, None])
+
+    def advance(self):
+        stats = {}
+        for g, (n, passed) in enumerate(self.window.tolist()):
+            if n >= 256:
+                delta = int(passed > .75*n) - int(passed < .35*n)
+                self.levels[g] = min(5, max(1, self.levels[g] + delta))
+                self.window[g].zero_()
+            stats[self.names[g]+"_level"] = self.levels[g]
+        self.target_level = self.group.new_tensor(self.levels + [0, 0])[self.group]
+        for name, (n, passed) in zip(self.names, self.totals.tolist()):
+            stats[name+"_episodes"] = n
+            stats[name+"_strict"] = passed
+        self.totals.zero_()
+        return stats
+
+    def state_dict(self):
+        return dict(seed=self.seed, episodes=list(self.episodes), levels=list(self.levels), window=self.window.clone())
+
+    def load_state_dict(self, state):
+        if self.seed != state["seed"] or len(self.episodes) != len(state["episodes"]):
+            raise ValueError("Resume adaptive PPO with the original seed and stream count")
+        self.episodes = list(state["episodes"])
+        self.levels = list(state["levels"])
+        self.target_level = self.group.new_tensor(self.levels + [0, 0])[self.group]
+        self.window.copy_(state["window"])
+
 
 
 class TransferNoise:

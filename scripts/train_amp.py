@@ -37,7 +37,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dynamics", choices=("off", "wide", "grip"), default="off",
                         help="X2 Nav physics randomization with a default single velocity perturbation")
     parser.add_argument("--push_profile", default="default",
-                        choices=("default", "warmup", "challenge", "lateral", "diagonal", "repeat"),
+                         choices=("default", "warmup", "challenge", "lateral", "diagonal", "repeat", "adaptive"),
                         help="Replace the default push in end-to-end X2 beam PPO or evaluation")
     parser.add_argument("--sim2real", choices=("off", "field", "stress"), default="off")
     parser.add_argument("--door_thickness", type=float, help="Jamb depth in metres. Does not change policy inputs.")
@@ -61,6 +61,10 @@ def main() -> None:
     parser = build_arg_parser()
     args_cli = parser.parse_args()
     navigation = args_cli.task == "CHE-X2-Nav-GTrXL-v0"
+    if args_cli.num_envs is None:
+        args_cli.num_envs = 64 if navigation else 4096
+    if args_cli.num_envs < 1:
+        parser.error("--num_envs must be positive")
     if args_cli.nav_stage == "distill":
         args_cli.end_to_end = True
         if not args_cli.nav_expert:
@@ -78,6 +82,11 @@ def main() -> None:
         parser.error("Impact profiles require --end_to_end --nav_course beam and --nav_stage ppo or eval")
     if args_cli.offset_beam and (not args_cli.end_to_end or args_cli.nav_course != "beam"):
         parser.error("--offset_beam requires an end-to-end X2 beam run")
+    if args_cli.push_profile == "adaptive":
+        if not (args_cli.nav_stage == "ppo" and args_cli.estimated_state and not args_cli.truth_steps
+                and args_cli.dynamics != "off" and args_cli.sim2real != "off" and args_cli.num_envs >= 10):
+            parser.error("Adaptive beam PPO needs 10+ streams, estimated state, zero truth, physics and sensor noise")
+        args_cli.offset_beam = True
     if args_cli.estimated_state and not (args_cli.end_to_end and args_cli.nav_stage in ("ppo", "eval")):
         parser.error("Estimated observations require end-to-end PPO or eval")
     if args_cli.truth_steps < 0 or (args_cli.truth_steps and not (
@@ -94,11 +103,6 @@ def main() -> None:
         parser.error("Use --nav_blind only in navigation evaluation")
     if args_cli.nav_early_return and (not navigation or args_cli.nav_stage != "eval"):
         parser.error("Select the post-exit steering profile during navigation evaluation")
-    if args_cli.num_envs is None:
-        args_cli.num_envs = 64 if navigation else 4096
-    if args_cli.num_envs < 1:
-        parser.error("--num_envs must be positive")
-
     app_launcher = AppLauncher(args_cli)
     simulation_app = app_launcher.app
 

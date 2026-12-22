@@ -9,7 +9,9 @@ from che_lab.core.obs_builder import build_obs_torch
 from che_lab.core.x2_estimator import SensorState
 from che_lab.core.x2_nav import local_xy
 from che_lab.core.x2_corridor import CorridorMeter, MixedMeter, MIXED_WIDTH
-from che_lab.core.x2_transfer import ImpactSchedule, PushSchedule, TransferNoise, balanced, sample_dynamics
+from che_lab.core.x2_transfer import (
+    AdaptiveImpacts, ImpactSchedule, PushSchedule, TransferNoise, balanced, lateral_risk, sample_dynamics,
+)
 from che_lab.core.x2_table import TableMeter, table_panels
 from che_lab.core.x2_beam import BEAM_SIZE, HEAD_RADIUS, beam_commands, beam_progress
 from che_lab.core.x2_door import DOOR_WIDTH, DOOR_THICKNESS, WALL_SPAN, WALL_HEIGHT, door_progress
@@ -127,7 +129,11 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.previous_pose = torch.zeros(self.num_envs, 3, device=self.device)
         self.last_yaw = torch.zeros(self.num_envs, device=self.device)
         self.start_yaw = torch.zeros_like(self.last_yaw)
-        if cfg.course != "table":
+        self.adaptive = (AdaptiveImpacts(self.num_envs, self.device, cfg.seed)
+                         if cfg.push_profile == "adaptive" else None)
+        if self.adaptive:
+            self.layout = torch.as_tensor(self.adaptive.layout(), device=self.device)
+        elif cfg.course != "table":
             layout = course_layout(cfg.course, self.num_envs, cfg.seed, distill=cfg.distill,
                                    offset_beam=cfg.offset_beam)
             self.layout = torch.as_tensor(layout, device=self.device)
@@ -147,6 +153,8 @@ class X2NavEnv(CHENavigationDirectEnv):
         if cfg.course == "beam":
             # Match goal and head guard across lanes. Only physics and scoring see this flag.
             self.open_lane = (torch.arange(self.num_envs, device=self.device) % 2 == 1) & cfg.distill
+            if self.adaptive:
+                self.open_lane = self.adaptive.group == 4
             self.post_xy[:, 1] = self.scene.env_origins[:, 1]
             self.head_id = self.robot.body_names.index("head_pitch_link")
             self.shoulders = [self.robot.body_names.index(s + "_shoulder_roll_link") for s in ("left", "right")]
@@ -154,7 +162,11 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.push = None
         if cfg.dynamics != "off":
             self._init_dynamics()
-        if cfg.push_profile != "default":
+        if self.adaptive:
+            self.push = self.adaptive
+            mass = self.robot.root_physx_view.get_masses().to(self.device)
+            self.mass_fraction = mass / mass.sum(1, keepdim=True)
+        elif cfg.push_profile != "default":
             self.push = ImpactSchedule(cfg.push_profile, self.num_envs, self.device, cfg.seed)
         elif cfg.dynamics != "off":
             delays = torch.tensor([p.delay_ticks for p in self.dynamics], device=self.device)
@@ -249,7 +261,13 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.last_command.copy_(actions)
         super()._pre_physics_step(self.perturb.actuate(actions) if self.perturb else actions)
         if self.push:
-            trigger = self.push.step(self.robot.data.root_pos_w[:, 2])
+            root = self.robot.data.root_pos_w
+            if self.adaptive:
+                # A shallower crouch cannot bypass a scheduled disturbance.
+                at_beam = root[:, 0] >= self.post_xy[:, 0] - BEAM_SIZE[0] / 2
+                trigger = self.push.step(root[:, 2], at_beam)
+            else:
+                trigger = self.push.step(root[:, 2])
             ids = trigger.nonzero(as_tuple=True)[0]
             if len(ids):
                 velocity = self.robot.data.root_vel_w[ids].clone()
@@ -414,7 +432,25 @@ class X2NavEnv(CHENavigationDirectEnv):
             tilt = d.projected_gravity_b[:, :2].abs()
             excess = (tilt[:, 0] - .32).relu() + (tilt[:, 1] - .15).relu()
             rate = d.root_ang_vel_b[:, :2].norm(dim=1)
-            reward -= 2. * excess + .05 * (rate - 1.5).relu()
+            posture_cost = 2. * excess + .05 * (rate - 1.5).relu()
+            if self.adaptive:
+                # Allow a brief lean and a corrective step. No relaxation of
+                # collision, joint, contact, fall or completion constraints.
+                hit = self.push.fired
+                early = hit & (self.push.since < round(.30 / self.step_dt))
+                posture_cost *= torch.where(early, .35, 1.)
+                active = hit & (self.push.since < self.push.recovery_ticks)
+                com = (self.mass_fraction[:, :, None] * d.body_com_pos_w).sum(1)
+                vy = (self.mass_fraction * d.body_com_lin_vel_w[:, :, 1]).sum(1)
+                miss = lateral_risk(com[:, 1], vy, com[:, 2] - self.scene.env_origins[:, 2],
+                                    d.body_pos_w[:, self.foot_body_ids, 1], support)
+                load = d.applied_torque[:, self.active_joint_ids].abs()
+                rated = d.joint_effort_limits[:, self.active_joint_ids].clamp_min(1.)
+                reward -= .1 * (load / rated - .85).relu().clamp_max(1.).amax(1)
+                reward -= active * (.50 * miss + .10 * (vy.abs() - .12).relu().clamp_max(1.))
+                reward += 5. * self.success.float()
+                self.extras["nav"]["impact_level"] = self.push.active.clone()
+            reward -= posture_cost
             stable = balanced(tilt[:, 0], tilt[:, 1], rate) & ~self.fallen & ~self.collision
             self.extras["nav"].update(pushed=self.push.fired.clone(), balanced=stable)
             if isinstance(self.push, ImpactSchedule):
