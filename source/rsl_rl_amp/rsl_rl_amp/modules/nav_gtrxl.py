@@ -229,16 +229,20 @@ class CourseStudent(WalkStopStudent):
                   & (memory.landmark[:, 0] == 0) & (count >= 15))
         return torch.where(accept[:, None], estimate, memory.landmark)
 
+    def observe_landmark(self, obs, image, stamp, memory, front):
+        prior = memory._replace(landmark=memory.landmark[:, :2])
+        landmark = self.observe_post(image, stamp, prior, front)
+        if hasattr(self, "door_projection"):
+            landmark = self.observe_door(obs, image, stamp, memory, landmark)
+        return landmark
+
     def forward(self, obs, image, stamp, memory):
         state = obs[:, :STATE_DIM]
         dx, dy = (obs[:, 94:95] * obs[:, 95:97]).unbind(1)
         sn, cs = obs[:, 101], 1. + obs[:, 102]
         front = cs * dx - sn * dy
         if image is not None:
-            prior = memory._replace(landmark=memory.landmark[:, :2])
-            landmark = self.observe_post(image, stamp, prior, front)
-            if hasattr(self, "door_projection"):
-                landmark = self.observe_door(obs, image, stamp, memory, landmark)
+            landmark = self.observe_landmark(obs, image, stamp, memory, front)
             memory = self.remember(state, image, stamp, memory)._replace(landmark=landmark)
         kind, offset = memory.landmark[:, :2].unbind(1)
         side = torch.where(kind.abs() == 1., kind, 0.)
@@ -352,7 +356,48 @@ class DoorStudent(BeamStudent):
         return torch.cat((action[:, :14], action[:, 14:15] + .80 * amount, arms.flatten(1)), 1)
 
 
+class CorridorStudent(DoorStudent):
+    """Reacquire geometry from fresh depth without resetting the gait or GTrXL."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("release", torch.tensor([.75, .95, 2.05]))
+
+    @classmethod
+    def transfer(cls, base, teacher=None):
+        net = cls().to(base.log_std.device)
+        net.load_state_dict({**base.state_dict(), "release": net.release})
+        return net
+
+    def observe_landmark(self, obs, image, stamp, memory, front):
+        # Corridor starts along the odometry x axis. Keep the offset in goal coordinates.
+        kind, offset, _ = memory.landmark.unbind(1)
+        post_end, beam_end, door_end = self.release.unbind()
+        end = torch.where(kind == DOOR_ID, door_end, torch.where(kind == BEAM_ID, beam_end, post_end))
+        free = (kind == 0) | (front < offset - end)
+        beam, beam_range = beam_view(image)
+        door, door_range = door_view(image)
+        z = image[:, 0, 4:12, 16:48] * CAMERA.far
+        mask = (image[:, 1, 4:12, 16:48] > .5) & (z > .9) & (z < 1.85)
+        count = mask.sum((1, 2))
+        narrow = (count >= 24) & (count < 95)
+        distance = 1.09 * (mask * z).sum((1, 2)) / count.clamp_min(1) + .22
+        col = (mask * self.columns).sum((1, 2)) / count.clamp_min(1)
+        # Project the post back onto the travel axis after turning out of the door.
+        sn, cs = obs[:, 101], 1. + obs[:, 102]
+        y = -obs[:, 94] * (sn * obs[:, 95] + cs * obs[:, 96])
+        post_y = y + sn * distance - cs * col * (distance - .22) / (1.09 * CAMERA.fx)
+        side = torch.where(post_y > 0, -1., 1.)
+        label = torch.where(door, DOOR_ID, torch.where(beam, BEAM_ID, torch.where(narrow, side, 0.)))
+        depth = torch.where(door, door_range, torch.where(beam, beam_range, distance))
+        candidate = torch.stack((label, torch.where(label != 0, front-depth, 0.), torch.zeros_like(front)), 1)
+        fresh = (stamp > memory.stamp) & free
+        return torch.where(fresh[:, None], candidate, memory.landmark)
+
+
 def navigation_model(saved=None):
+    if saved is not None and "release" in saved["model"]:
+        return CorridorStudent()
     if saved is not None and "door_projection" in saved["model"]:
         return DoorStudent()
     if saved is not None and "duck_projection" in saved["model"]:

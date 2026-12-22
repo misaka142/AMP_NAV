@@ -21,7 +21,7 @@ POST_SIZE = (.30, .30, 1.60)
 
 
 def course_layout(course, n, seed):
-    """One seeded row per stream (goal x/y, yaw, obstacle x, post y or beam underside)."""
+    """Goal x/y, yaw, obstacle x/y. Corridor appends beam x, underside and door x."""
     rng = np.random.default_rng(seed)
     layout = np.zeros((n, 5), dtype=np.float32)
     layout[:, 0] = 3.
@@ -31,6 +31,14 @@ def course_layout(course, n, seed):
         layout[:, 0] = 4.2
         layout[:, 3] = rng.uniform(1.65, 1.85, n)
         layout[:, 4] = rng.uniform(.08, .15, n) * np.where(np.arange(n) % 2, -1., 1.)
+    elif course == "corridor":
+        layout = np.zeros((n, 8), dtype=np.float32)
+        layout[:, 5] = rng.uniform(1.64, 1.80, n)
+        layout[:, 6] = rng.uniform(1.15, 1.18, n)
+        layout[:, 7] = layout[:, 5] + rng.uniform(3.95, 4.35, n)
+        layout[:, 3] = layout[:, 7] + rng.uniform(4.35, 4.85, n)
+        layout[:, 4] = rng.uniform(.08, .15, n) * np.where(np.arange(n) % 2, -1., 1.)
+        layout[:, 0] = layout[:, 3] + rng.uniform(2.4, 2.65, n)
     elif course == "door":
         layout[:, 0] = 6.
         layout[:, 2] = rng.uniform(-.05, .05, n)

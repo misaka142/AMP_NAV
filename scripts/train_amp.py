@@ -27,7 +27,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--task", type=str, default="CHE-G1-AMP-Vel-v0", help="Registered CHE Gym task ID.")
     parser.add_argument("--num_envs", type=int, help="Parallel environments (64 for head depth, otherwise 4096).")
     parser.add_argument("--nav_stage", choices=("bc", "ppo", "eval"), default="bc")
-    parser.add_argument("--nav_course", choices=("straight", "turn", "pillar", "beam", "door"), default="straight")
+    parser.add_argument("--nav_course", choices=("straight", "turn", "pillar", "beam", "door", "corridor"), default="straight")
     parser.add_argument("--door_thickness", type=float, help="Jamb depth in metres. Does not change policy inputs.")
     parser.add_argument("--nav_blind", action="store_true", help="Eval only: mask depth to test visual dependence")
     parser.add_argument("--nav_early_return", action="store_true",
@@ -102,11 +102,15 @@ def main() -> None:
         from rsl_rl_amp.runners.nav_runner import run_navigation
         from che_lab.core.x2_beam import BEAM_SECONDS, LOOK_UP
         from che_lab.core.x2_door import DOOR_SECONDS
+        from che_lab.core.x2_corridor import CORRIDOR_SECONDS
         env_cfg.brake_at = args_cli.brake_at
         env_cfg.course = args_cli.nav_course
         env_cfg.blind = args_cli.nav_blind
-        if env_cfg.course in ("door", "beam"):
-            env_cfg.episode_length_s = DOOR_SECONDS if env_cfg.course == "door" else BEAM_SECONDS
+        durations = {"beam": BEAM_SECONDS, "door": DOOR_SECONDS, "corridor": CORRIDOR_SECONDS}
+        if env_cfg.course in durations:
+            env_cfg.episode_length_s = durations[env_cfg.course]
+            if env_cfg.course == "corridor":
+                env_cfg.scene.env_spacing = 24.
             if args_cli.door_thickness is not None:
                 env_cfg.door_thickness = args_cli.door_thickness
             env_cfg.head_pitch = LOOK_UP
@@ -123,6 +127,9 @@ def main() -> None:
             if env_cfg.course == "door":
                 env_cfg.viewer.eye = (6.8, -4.2, 6.4)
                 env_cfg.viewer.lookat = (3., 0., .65)
+            if env_cfg.course == "corridor":
+                env_cfg.viewer.eye = (8., -6.2, 8.8)
+                env_cfg.viewer.lookat = (6.5, 0., .6)
             env_cfg.viewer.resolution = (960, 544)
         env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.nav_video else None)
         try:

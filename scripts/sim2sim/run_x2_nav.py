@@ -1,4 +1,4 @@
-"""500 Hz X2 closed-loop evaluation on reproducible walking, steering and pillar courses."""
+"""500 Hz X2 closed-loop evaluation on single obstacles and continuous corridors."""
 import argparse
 import csv
 import json
@@ -20,6 +20,7 @@ from che_lab.core.mjcf_builder import (
     NavigationScenario, ObstacleBox, build_arena_mjcf, get_mujoco_joint_bindings, reset_robot_in_mujoco,
 )
 from che_lab.core.nav_teacher import load_teacher
+from che_lab.core.x2_corridor import CORRIDOR_SECONDS, CorridorMeter, milestones
 from che_lab.core.x2_door import (DOOR_WIDTH, DOOR_THICKNESS, DOOR_SECONDS, WALL_HEIGHT,
                                  WALL_SPAN, door_progress)
 from che_lab.core.x2_beam import (
@@ -93,21 +94,28 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
     torch.set_num_threads(1)
     torch.manual_seed(seed)
     spec = get_embodiment_spec("x2", 29)
-    gx, gy, start_yaw, px, py = map(float, layout)
+    gx, gy, start_yaw, px, py = map(float, layout[:5])
     boxes = ()
     beam = course == "beam"
     door = course == "door"
-    if door:
-        boxes = tuple(ObstacleBox(name, (px, sign * (WALL_SPAN + DOOR_WIDTH) / 2, WALL_HEIGHT / 2),
+    corridor = course == "corridor"
+    if corridor:
+        bx, bottom, door_x = map(float, layout[5:])
+        transit = CorridorMeter(batch(layout), door_thickness)
+    if door or corridor:
+        center = door_x if corridor else px
+        boxes = tuple(ObstacleBox(name, (center, sign * (WALL_SPAN + DOOR_WIDTH) / 2, WALL_HEIGHT / 2),
                                   (door_thickness / 2, WALL_SPAN / 2, WALL_HEIGHT / 2))
                       for name, sign in (("left", 1), ("right", -1)))
-    elif beam:
-        boxes = (ObstacleBox("beam", (px, 0., py + BEAM_SIZE[2] / 2.), tuple(s / 2 for s in BEAM_SIZE)),)
-    elif px:
-        boxes = (ObstacleBox("post", (px, py, .81), tuple(s / 2 for s in POST_SIZE)),)
+    if beam or corridor:
+        if beam:
+            bx, bottom = px, py
+        boxes += (ObstacleBox("beam", (bx, 0., bottom + BEAM_SIZE[2] / 2.), tuple(s / 2 for s in BEAM_SIZE)),)
+    if course == "pillar" or corridor:
+        boxes += (ObstacleBox("post", (px, py, .81), tuple(s / 2 for s in POST_SIZE)),)
     scenario = NavigationScenario(course, (0., 0.), (gx, gy), boxes)
     model, data, scenario = build_arena_mjcf("x2", scenario, sim_dt=.002,
-                                             head_guard_radius=HEAD_RADIUS if beam or door else None)
+                                             head_guard_radius=HEAD_RADIUS if beam or door or corridor else None)
     reset_robot_in_mujoco(model, data, spec, yaw=start_yaw)
     obstacles = [model.geom("obs_" + box.name).id for box in boxes]
     if boxes:
@@ -161,7 +169,8 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
     entry_tick = exit_tick = None
     head_gap = float("inf")
     contact_link = ""
-    steps = round((DOOR_SECONDS if door else BEAM_SECONDS if beam else 16.) / DT)
+    contact_object = ""
+    steps = round((CORRIDOR_SECONDS if corridor else DOOR_SECONDS if door else BEAM_SECONDS if beam else 16.) / DT)
     for t in range(steps):
         xy = data.qpos[:2]
         yaw = quat_wxyz_to_yaw_np(data.qpos[3:7])
@@ -209,6 +218,7 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
                     pair = data.contact.geom[hit][0]
                     other = pair[pair != ob][0]
                     contact_link = model.body(model.geom_bodyid[other]).name
+                    contact_object = model.geom(ob).name
                     collision = True
                     break
             if collision:
@@ -231,6 +241,12 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         gz = projected_gravity_from_quat_np(data.qpos[3:7])[2]
         fallen = (gz > -.35 or data.qpos[2] < .28)
         upright = gz < -.95 and data.qpos[2] >= .58
+        if corridor:
+            ready = transit.step(batch(data.qpos[:3]), batch(data.body("head_pitch_link").xpos),
+                                 batch(data.xpos[body_ids, 0].min()), batch(actual_yaw))
+            early = bool(transit.early[0])
+            upright = upright and bool(ready[0])
+            head_gap = min(head_gap, transit.gap.item())
         if door:
             dx = data.qpos[0] - post_xy[0]
             rear = data.xpos[body_ids, 0].min() - post_xy[0]
@@ -265,6 +281,9 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         if door:
             rows[-1].update(yaw=actual_yaw, rear_margin=rear - door_thickness/2.,
                             entered=int(entered[0]), cleared=cleared, contact_link=contact_link)
+        if corridor:
+            rows[-1].update(stage=int(transit.stage[0]), yaw=actual_yaw, contact_link=contact_link,
+                            contact_object=contact_object)
         if collision or fallen or early or success.item():
             status = "collision" if collision else "fall" if fallen else "early_turn" if early else "success"
             break
@@ -295,6 +314,12 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
                        entered=bool(entered[0]), cleared=cleared, entry_tick=entry_tick, exit_tick=exit_tick,
                        final_yaw_rad=float(actual_yaw))
         summary.pop("post_y")
+    if corridor:
+        summary.pop("min_link_origin_gap_m")  # horizontal distance is zero under an overhead beam
+        summary.update(beam_x=bx, beam_bottom=bottom, door_x=door_x, width=DOOR_WIDTH, thickness=door_thickness,
+                       stage=rows[-1]["stage"], contact_object=contact_object, contact_link=contact_link,
+                       min_head_gap_m=head_gap if np.isfinite(head_gap) else None,
+                       **milestones([r["stage"] for r in rows], [r["bypass"] for r in rows]))
     (output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(summary, flush=True)
     return status
@@ -304,7 +329,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--student", type=Path, help="Nav student .pt or .onnx, otherwise run the pinned teacher")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--course", choices=("straight", "turn", "pillar", "beam", "door"), default="straight")
+    parser.add_argument("--course", choices=("straight", "turn", "pillar", "beam", "door", "corridor"), default="straight")
     parser.add_argument("--door_thickness", type=float, default=DOOR_THICKNESS)
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
