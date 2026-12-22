@@ -90,3 +90,16 @@ def test_oblique_beam_does_not_latch_as_a_post():
     z[1,:18,27:33]=1.8
     mark=net.observe_landmark(obs,depth_channels(z),torch.tensor([5,5]),net.initial(2),obs[:,94])
     assert mark[:,0].tolist()==[2.,-1.]
+
+
+def test_keep_door_estimate_when_turning_sideways():
+    net = nav.RobustStudent()
+    obs = torch.zeros(1,103)
+    obs[:,94:96] = torch.tensor([7.,1.])
+    obs[:,101] = -.21
+    z = torch.full((1,40,64),2.)
+    z[:,:,29:35] = 0.
+    memory = net.initial(1)
+    memory.landmark[0] = torch.tensor([3.,4.,0.,.07])
+    mark = net.observe_landmark(obs, depth_channels(z), torch.tensor([5]), memory, obs[:,94])
+    torch.testing.assert_close(mark, memory.landmark)

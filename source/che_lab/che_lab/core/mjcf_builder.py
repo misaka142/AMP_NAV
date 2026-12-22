@@ -485,7 +485,8 @@ def build_arena_mjcf(
         attrib={
             "name": "ground_floor",
             "type": "plane",
-            "size": "20 20 0.1",
+            # MuJoCo rays clip to the visible plane. Leave room beyond long routes.
+            "size": f"{max(20., abs(scen.goal_xy[0]) + 7.)} {max(20., abs(scen.goal_xy[1]) + 7.)} 0.1",
             "pos": "0 0 0",
             "contype": "1",
             "conaffinity": "1",

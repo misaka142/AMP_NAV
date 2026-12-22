@@ -287,7 +287,9 @@ class CourseStudent(WalkStopStudent):
             remaining = yaw.cos() * dx - yaw.sin() * dy - offset
             lateral = -(yaw.sin() * dx + yaw.cos() * dy)
             if robust:
-                lateral = lateral - memory.landmark[:, 3]
+                # Ignore sub-pixel offsets near the goal line.
+                shift = memory.landmark[:, 3]
+                lateral = lateral - torch.where(shift.abs() < .024, 0., shift)
             fraction, features = door_features(remaining, lateral, yaw)
             # Return to the normal walk and brake response only after facing forward.
             active = ((remaining + 2.05) / .40).clamp(0., 1.) * (kind == DOOR_ID).float()
@@ -465,7 +467,8 @@ class RobustStudent(CorridorStudent):
         overhead = free & (stamp > memory.stamp) & (supports < 12)
         label = torch.where(overhead, visible.float()*BEAM_ID, label)
         offset = torch.where(overhead & visible, along-distance, offset)
-        update = (stamp > memory.stamp) & opening & (free | ((label == DOOR_ID) & (yaw.abs() < .26)))
+        # Once side-stepping, the nearer jamb hides the far edge of the gap.
+        update = (stamp > memory.stamp) & opening & (free | ((label == DOOR_ID) & (yaw.abs() < .10)))
         refine = (old[:,0] == DOOR_ID) & ~free
         target = torch.where(refine, torch.lerp(old[:,3], shift, .26), shift)
         center_y = torch.where(update, target.clamp(-.14, .14), old[:,3])
