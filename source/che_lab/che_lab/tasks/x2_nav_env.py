@@ -7,6 +7,7 @@ from isaaclab.utils import configclass
 
 from che_lab.core.obs_builder import build_obs_torch
 from che_lab.core.x2_beam import BEAM_SIZE, HEAD_RADIUS, beam_commands, beam_progress
+from che_lab.core.x2_door import DOOR_WIDTH, DOOR_THICKNESS, WALL_SPAN, WALL_HEIGHT, door_progress
 from che_lab.core.perception import quat_wxyz_to_yaw_torch
 from che_lab.core.x2_nav import (
     CAMERA, DT, GOAL_RADIUS, STATE_DIM, VISION_PERIOD, Approach, DepthStream, StopMeter, student_state,
@@ -32,6 +33,7 @@ class X2NavCfg(CHENavigationEnvCfg):
     course: str = "straight"
     blind: bool = False
     head_pitch: float = 0.
+    door_thickness: float = DOOR_THICKNESS
     head_camera: TiledCameraCfg = TiledCameraCfg(
         prim_path="/World/envs/env_.*/Robot/head_pitch_link/DepthCamera",
         offset=TiledCameraCfg.OffsetCfg(pos=CAMERA.position, rot=CAMERA.rotation, convention="world"),
@@ -55,24 +57,36 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.camera = TiledCamera(self.cfg.head_camera)
         self.scene.sensors["head_depth"] = self.camera
         beam = self.cfg.course == "beam"
-        if beam:
+        door = self.cfg.course == "door"
+        if beam or door:
             # The simplified URDF has a visual head, but no collision shape.
             guard = sim_utils.SphereCfg(radius=HEAD_RADIUS, visible=False,
                                         collision_props=sim_utils.CollisionPropertiesCfg())
             guard.func("/World/envs/env_0/Robot/head_pitch_link/nav_guard", guard)
-        if self.cfg.course == "pillar" or beam:
-            path = "/World/envs/env_.*/Beam" if beam else "/World/envs/env_.*/Pillar"
-            self.post = RigidObject(RigidObjectCfg(
+        self.barriers = []
+        if door:
+            size = (self.cfg.door_thickness, WALL_SPAN, WALL_HEIGHT)
+            panels = [(name, (2.6, sign * (WALL_SPAN + DOOR_WIDTH) / 2, WALL_HEIGHT / 2))
+                      for name, sign in (("LeftJamb", 1), ("RightJamb", -1))]
+        elif beam or self.cfg.course == "pillar":
+            size = BEAM_SIZE if beam else POST_SIZE
+            panels = [("Beam", (1.72, 0., 1.30))] if beam else [("Pillar", (1.75, .1, .81))]
+        else:
+            return
+        for name, xyz in panels:
+            path = "/World/envs/env_.*/" + name
+            body = RigidObject(RigidObjectCfg(
                 prim_path=path,
                 spawn=sim_utils.CuboidCfg(
-                    size=BEAM_SIZE if beam else POST_SIZE, activate_contact_sensors=True,
+                    size=size, activate_contact_sensors=True,
                     rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True, disable_gravity=True),
                     collision_props=sim_utils.CollisionPropertiesCfg(),
                     visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(.88, .32, .12))),
-                init_state=RigidObjectCfg.InitialStateCfg(pos=(1.72, 0., 1.30) if beam else (1.75, .1, .81))))
-            self.scene.rigid_objects["post"] = self.post
-            self.post_sensor = ContactSensor(ContactSensorCfg(prim_path=path, history_length=self.cfg.decimation))
-            self.scene.sensors["post_contact"] = self.post_sensor
+                init_state=RigidObjectCfg.InitialStateCfg(pos=xyz)))
+            sensor = ContactSensor(ContactSensorCfg(prim_path=path, history_length=self.cfg.decimation))
+            self.scene.rigid_objects[name] = body
+            self.scene.sensors[name + "_contact"] = sensor
+            self.barriers.append((body, sensor, xyz[1] if door else 0.))
 
     def __init__(self, cfg, **kwargs):
         super().__init__(cfg, **kwargs)
@@ -87,6 +101,8 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.layout = torch.as_tensor(course_layout(cfg.course, self.num_envs, cfg.seed), device=self.device)
         self.post_xy = self.scene.env_origins[:, :2] + self.layout[:, 3:5]
         self.under_beam = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        if cfg.course == "door":
+            self.in_door = torch.zeros_like(self.under_beam)
         if cfg.course == "beam":
             self.post_xy[:, 1] = self.scene.env_origins[:, 1]
             self.head_id = self.robot.body_names.index("head_pitch_link")
@@ -105,19 +121,22 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.commands_5d[env_ids] = self.approach.commands()[env_ids]
         self.previous_pose[env_ids, :2] = self.scene.env_origins[env_ids, :2]
         initial = self.layout[env_ids, 2]
-        if self.cfg.course == "turn":
+        if self.cfg.course in ("turn", "door"):
             root = self.robot.data.default_root_state[env_ids, :7].clone()
             root[:, :3] += self.scene.env_origins[env_ids]
             root[:, 3], root[:, 6] = (.5 * initial).cos(), (.5 * initial).sin()
             self.robot.write_root_pose_to_sim(root, env_ids)
             self.command_state.reset(env_ids, initial, .635)
-        if self.cfg.course in ("pillar", "beam"):
-            pose = self.post.data.default_root_state[env_ids, :7].clone()
+        if self.cfg.course == "door":
+            self.in_door[env_ids] = False
+        for body, _, lateral in self.barriers:
+            pose = body.data.default_root_state[env_ids, :7].clone()
             pose[:, :2] = self.post_xy[env_ids]
+            pose[:, 1] += lateral
             if self.cfg.course == "beam":
                 self.under_beam[env_ids] = False
                 pose[:, 2] = self.layout[env_ids, 4] + BEAM_SIZE[2] / 2.
-            self.post.write_root_pose_to_sim(pose, env_ids)
+            body.write_root_pose_to_sim(pose, env_ids)
         self.start_yaw[env_ids] = initial
         self.previous_pose[env_ids, 2] = initial
         self.last_yaw[env_ids] = initial
@@ -176,8 +195,16 @@ class X2NavEnv(CHENavigationDirectEnv):
         timeout = self.episode_length_buf >= self.max_episode_length
         self.collision = torch.zeros_like(fallen)
         self.clearance = torch.full_like(distance, float("inf"))
-        if self.cfg.course in ("pillar", "beam"):
-            self.collision = pillar_contact(self.post_sensor.data.net_forces_w_history)
+        for _, sensor, _ in self.barriers:
+            self.collision |= pillar_contact(sensor.data.net_forces_w_history)
+        if self.cfg.course == "door":
+            delta_xy = d.root_pos_w[:, :2] - self.post_xy
+            rear = d.body_pos_w[:, :, 0].amin(1) - self.post_xy[:, 0]
+            self.in_door, self.cleared, ready = door_progress(
+                self.in_door, delta_xy[:, 0], delta_xy[:, 1], rear, yaw, self.cfg.door_thickness)
+            self.early = self.in_door & ~self.cleared & (yaw.sin().abs() <= .94)
+            self.rear_margin = rear - self.cfg.door_thickness / 2
+            upright &= ready
         if self.cfg.course == "beam":
             relative = d.body_pos_w - self.scene.env_origins[:, None, :]
             head = relative[:, self.head_id]
@@ -189,10 +216,13 @@ class X2NavEnv(CHENavigationDirectEnv):
             # Diagnostic only: horizontal offsets of link origins from the box.
             delta = (d.body_pos_w[:, :, :2] - self.post_xy[:, None]).abs() - POST_SIZE[0] / 2.
             self.clearance = delta.clamp_min(0.).norm(dim=-1).amin(dim=1)
+        failed = fallen | self.collision
+        if self.cfg.course == "door":
+            failed |= self.early
         self.stopped, self.success = self.stop.update(distance, d.root_lin_vel_w[:, :2], rate, upright,
-                                                       fallen | timeout | self.collision)
+                                                       failed | timeout)
         self.fallen, self.distance = fallen, distance
-        return fallen | self.collision | self.success, timeout
+        return failed | self.success, timeout
 
     def _get_rewards(self):
         d = self.robot.data
@@ -219,6 +249,11 @@ class X2NavEnv(CHENavigationDirectEnv):
                                   held=self.stop.held.clone(), speed=speed, slip=slip,
                                   contacts=support.sum(1), waist_limit=at_limit,
                                   collision=self.collision, clearance=self.clearance)
+        if self.cfg.course == "door":
+            reward += .2 * self.cleared.float() - 5. * self.early.float()
+            self.extras["nav"].update(entered=self.in_door.clone(), cleared=self.cleared, early=self.early,
+                                      yaw=self.last_yaw.clone(), rear=self.rear_margin,
+                                      lateral=d.root_pos_w[:, 1] - self.post_xy[:, 1])
         if self.cfg.course == "beam":
             height = d.root_pos_w[:, 2]
             reward += .2 * (self.cleared & (height >= .58)).float() - .4 * (.045 - self.clearance).clamp_min(0.)

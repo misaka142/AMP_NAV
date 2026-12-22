@@ -31,6 +31,10 @@ def course_layout(course, n, seed):
         layout[:, 0] = 4.2
         layout[:, 3] = rng.uniform(1.65, 1.85, n)
         layout[:, 4] = rng.uniform(.08, .15, n) * np.where(np.arange(n) % 2, -1., 1.)
+    elif course == "door":
+        layout[:, 0] = 6.
+        layout[:, 2] = rng.uniform(-.05, .05, n)
+        layout[:, 3] = rng.uniform(2.48, 2.72, n)
     elif course == "beam":
         layout[:, 0] = 3.65
         layout[:, 3] = rng.uniform(1.64, 1.80, n)

@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from che_lab.core.x2_nav import CAMERA, STATE_DIM, ankle_brake, course_steering
 from che_lab.core.x2_beam import BEAM_ID, LOW_HEIGHT, LOW_SPEED, beam_fraction, beam_view
+from che_lab.core.x2_door import DOOR_ID, door_features, door_view
 
 
 class Memory(NamedTuple):
@@ -14,7 +15,7 @@ class Memory(NamedTuple):
     length: torch.Tensor
     feature: torch.Tensor
     stamp: torch.Tensor   # last accepted capture tick, -1 on reset
-    landmark: torch.Tensor  # [batch, 2] direction (+/-1), beam (2) or empty (0), and offset
+    landmark: torch.Tensor  # type, longitudinal offset, plus initial goal bearing for DoorStudent
 
     def detach(self):
         return Memory(*(x.detach() for x in self))
@@ -234,10 +235,13 @@ class CourseStudent(WalkStopStudent):
         sn, cs = obs[:, 101], 1. + obs[:, 102]
         front = cs * dx - sn * dy
         if image is not None:
-            landmark = self.observe_post(image, stamp, memory, front)
+            prior = memory._replace(landmark=memory.landmark[:, :2])
+            landmark = self.observe_post(image, stamp, prior, front)
+            if hasattr(self, "door_projection"):
+                landmark = self.observe_door(obs, image, stamp, memory, landmark)
             memory = self.remember(state, image, stamp, memory)._replace(landmark=landmark)
-        kind, offset = memory.landmark.unbind(1)
-        side = torch.where(kind == BEAM_ID, 0., kind)
+        kind, offset = memory.landmark[:, :2].unbind(1)
+        side = torch.where(kind.abs() == 1., kind, 0.)
         # Keep lateral clearance until the pelvis passes the observed face. Then
         # blend back towards the actual goal over 0.6 m of odometry.
         end, width = self.return_window.unbind()
@@ -256,11 +260,24 @@ class CourseStudent(WalkStopStudent):
         fast = torch.cat((obs[:, :94], heading, self.basis(state)), 1)
         fused = torch.cat((state, memory.feature), 1)
         steer = F.linear(torch.stack((lateral, 1.1 * turn), 1), self.steering)
-        hidden = self.actor[0](fast) + steer + .02 * self.adaptation(fused)
+        hidden = self.actor[0](fast) + steer
         if hasattr(self, "duck_projection"):
             crouch = (.64 - (.64 - LOW_HEIGHT) * blend <= .52).float()
             hidden = hidden + F.linear(torch.stack((blend, crouch), 1), self.duck_projection)
-        action = self.actor[1:](hidden) + ankle_brake(state)[:, None] * self.ankles
+        brake = ankle_brake(state)[:, None]
+        if hasattr(self, "door_projection"):
+            yaw = torch.atan2(sn, cs) - memory.landmark[:, 2]
+            remaining = yaw.cos() * dx - yaw.sin() * dy - offset
+            lateral = -(yaw.sin() * dx + yaw.cos() * dy)
+            fraction, features = door_features(remaining, lateral, yaw)
+            # Return to the normal walk and brake response only after facing forward.
+            active = ((remaining + 2.05) / .40).clamp(0., 1.) * (kind == DOOR_ID).float()
+            body = F.linear(obs[:, :94], self.actor[0].weight[:, :94], self.actor[0].bias)
+            hidden = torch.lerp(hidden, body + F.linear(features, self.door_projection), active[:, None])
+            brake = brake * (1. - active[:, None])
+        action = self.actor[1:](hidden + .02 * self.adaptation(fused)) + brake * self.ankles
+        if hasattr(self, "door_projection"):
+            action = self.tuck(action, (fraction * active)[:, None])
         return action, self.critic(fused.detach()).squeeze(-1), memory
 
 
@@ -292,7 +309,52 @@ class BeamStudent(CourseStudent):
         return torch.where((found & fresh)[:, None], proposal, prior)
 
 
+class DoorStudent(BeamStudent):
+    """Single actor with a depth-anchored sidestep on a straight approach to a centred doorway."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("door_projection", torch.zeros(256, 6))
+
+    def initial(self, batch):
+        mem = super().initial(batch)
+        return mem._replace(landmark=self.log_std.new_zeros(batch, 3))
+
+    @classmethod
+    @torch.no_grad()
+    def transfer(cls, base, teacher):
+        if not isinstance(base, BeamStudent):
+            raise ValueError("Door training starts from a BeamStudent checkpoint")
+        net = cls().to(base.log_std.device)
+        net.load_state_dict({**net.state_dict(), **base.state_dict()})
+        w = teacher[0].weight
+        net.door_projection.copy_(torch.cat((w[:, 7:10], w[:, 13:14] - w[:, 11:12], w[:, 102:104]), 1))
+        return net
+
+    @staticmethod
+    def observe_door(obs, image, stamp, memory, prior):
+        found, distance = door_view(image)
+        accept = (found & (stamp > memory.stamp) & (memory.length < 4) & (memory.landmark[:, 0] == 0))
+        # Store the initial approach axis in reset-relative coordinates, even on an angled start.
+        axis = torch.atan2(obs[:, 101], 1. + obs[:, 102]) + torch.atan2(obs[:, 96], obs[:, 95])
+        proposal = torch.stack((torch.full_like(distance, DOOR_ID), obs[:, 94] - distance, axis), 1)
+        return torch.where(accept[:, None], proposal, torch.cat((prior, memory.landmark[:, 2:]), 1))
+
+    @staticmethod
+    def tuck(action, amount):
+        # Targets in normalized coordinates, relative to shoulder +0.15 and elbow -0.85 rad.
+        arms = action[:, 15:].reshape(-1, 2, 7)
+        t = amount[:, None]
+        arms = torch.cat((torch.lerp(arms[:, :, :1], torch.full_like(arms[:, :, :1], .17 / .25), t),
+                          arms[:, :, 1:3],
+                          torch.lerp(arms[:, :, 3:4], torch.full_like(arms[:, :, 3:4], .53 / .25), t),
+                          arms[:, :, 4:]), 2)
+        return torch.cat((action[:, :14], action[:, 14:15] + .80 * amount, arms.flatten(1)), 1)
+
+
 def navigation_model(saved=None):
+    if saved is not None and "door_projection" in saved["model"]:
+        return DoorStudent()
     if saved is not None and "duck_projection" in saved["model"]:
         return BeamStudent()
     if saved is not None and "steering" in saved["model"]:

@@ -8,10 +8,11 @@ from pathlib import Path
 import torch
 
 from che_lab.core.nav_teacher import TEACHER_SHA, load_teacher
+from che_lab.core.x2_door import DOOR_WIDTH
 from che_lab.core.x2_amp import X2MotionDataset
 from che_lab.core.x2_nav import CAMERA, DT, TASK, VISION_PERIOD, applied_action
 from rsl_rl_amp.algorithms.nav_learning import NavPPO, imitate
-from rsl_rl_amp.modules.nav_gtrxl import BeamStudent, CourseStudent, navigation_model
+from rsl_rl_amp.modules.nav_gtrxl import BeamStudent, CourseStudent, DoorStudent, navigation_model
 from rsl_rl_amp.storage.nav_sequence import Recorder
 
 
@@ -38,6 +39,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
     layouts = env.layout.cpu().tolist() if hasattr(env, "layout") else None
     decisions = []
     beam_samples = []
+    door_samples = []
     for t in range(env.max_episode_length):
         tick = env.common_step_counter
         image = recorder.record(obs, tick)
@@ -56,6 +58,9 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
         done = term | timeout
         recorder.finish_step(done)
         m = info["nav"]
+        if "rear" in m:
+            door_samples.append(torch.stack([m[k] for k in
+                ("yaw", "lateral", "rear", "entered", "cleared", "early")], 1))
         if "head_top" in m:
             beam_samples.append(torch.stack([m[k] for k in
                 ("pelvis", "head_top", "shoulder", "torso", "entered", "cleared")], 1))
@@ -75,6 +80,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
     lengths = data[:, :, 0].sum(0).long()
     sides = torch.stack(decisions).cpu() if decisions else None
     beam_data = torch.stack(beam_samples).cpu() if beam_samples else None
+    door_data = torch.stack(door_samples).cpu() if door_samples else None
     rows = []
     for i, length in enumerate(lengths.tolist()):
         episode = data[:length, i].cpu()
@@ -95,7 +101,24 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
             gx, gy, yaw, px, py = layouts[i]
             kind = int(sides[length-1, i]) if sides is not None else 0
             rows[-1].update(goal_x=gx, goal_y=gy, start_yaw=yaw)
-            if beam_data is not None:
+            if door_data is not None:
+                profile = door_data[:length, i]
+                if profile[-1, 5] and status == "timeout":
+                    rows[-1]["status"] = "early_turn"
+                entry = profile[:, 3].nonzero()
+                exit_ = profile[:, 4].nonzero()
+                rows[-1].update(door_x=px, width=DOOR_WIDTH, thickness=env.cfg.door_thickness,
+                                landmark=kind, entered=bool(len(entry)), cleared=bool(len(exit_)),
+                                entry_tick=int(entry[0, 0]) if len(entry) else "",
+                                exit_tick=int(exit_[0, 0]) if len(exit_) else "",
+                                final_yaw_rad=float(profile[-1, 0]), final_y=float(profile[-1, 1]))
+                if i == 0:
+                    write_csv(output / f"{name}_door.csv", [
+                        dict(tick=j, yaw=float(p[0]), y=float(p[1]), rear_margin=float(p[2]),
+                             entered=bool(p[3]), cleared=bool(p[4]), landmark=int(sides[j, i]),
+                             distance=float(episode[j, 3]), speed=float(episode[j, 4]), held=int(episode[j, 8]))
+                        for j, p in enumerate(profile)])
+            elif beam_data is not None:
                 profile = beam_data[:length, i]
                 overlap = torch.isfinite(episode[:, 10])
                 rows[-1].update(beam_x=px, beam_bottom=py, landmark=kind,
@@ -183,12 +206,15 @@ def run_navigation(env, cfg, args, directory):
     if stage in ("ppo", "eval") and saved is None:
         raise ValueError("Use --resume_ckpt with a distilled navigation checkpoint")
     beam = env.cfg.course == "beam"
-    upgrade = (not isinstance(model, BeamStudent) if beam else
-               env.cfg.course != "straight" and not isinstance(model, CourseStudent))
+    door = env.cfg.course == "door"
+    target = DoorStudent if door else BeamStudent if beam else CourseStudent
+    upgrade = env.cfg.course != "straight" and not isinstance(model, target)
+    if door:
+        meta.update(door_width=DOOR_WIDTH, door_thickness=env.cfg.door_thickness)
     if stage != "eval":
         teacher, snapshot = load_teacher(args.teacher_ckpt, env.device)
         if upgrade:
-            model = (BeamStudent if beam else CourseStudent).transfer(model, teacher)
+            model = target.transfer(model, teacher)
             meta.update(source_iteration=saved["iteration"], source_stage=saved["meta"]["stage"])
     meta.update(model_type=type(model).__name__, state_dim=env.cfg.observation_space)
     if isinstance(model, CourseStudent):
@@ -201,6 +227,9 @@ def run_navigation(env, cfg, args, directory):
     (out / "navigation.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     if stage == "eval":
         return episodes(env, out, model=model.eval(), video=args.nav_video)
+    if door and upgrade:
+        torch.save(dict(meta=dict(meta, inference_only=True), iteration=0, model=model.state_dict()),
+                   out / "door_initial.pt")
     if beam and upgrade:
         # Reject unusable geometry before collecting student experience. Never train on failed teacher tails.
         episodes(env, out, teacher=teacher, video=args.nav_video)

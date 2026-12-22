@@ -20,6 +20,8 @@ from che_lab.core.mjcf_builder import (
     NavigationScenario, ObstacleBox, build_arena_mjcf, get_mujoco_joint_bindings, reset_robot_in_mujoco,
 )
 from che_lab.core.nav_teacher import load_teacher
+from che_lab.core.x2_door import (DOOR_WIDTH, DOOR_THICKNESS, DOOR_SECONDS, WALL_HEIGHT,
+                                 WALL_SPAN, door_progress)
 from che_lab.core.x2_beam import (
     BEAM_SECONDS, BEAM_SIZE, HEAD_RADIUS, LOOK_UP, beam_commands, beam_progress,
 )
@@ -87,25 +89,30 @@ def batch(x):
 
 @torch.no_grad()
 def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0., 0., 0., 0.),
-        noise=False, seed=0, blind=False, course="straight"):
+        noise=False, seed=0, blind=False, course="straight", door_thickness=DOOR_THICKNESS):
     torch.set_num_threads(1)
     torch.manual_seed(seed)
     spec = get_embodiment_spec("x2", 29)
     gx, gy, start_yaw, px, py = map(float, layout)
     boxes = ()
     beam = course == "beam"
-    if beam:
+    door = course == "door"
+    if door:
+        boxes = tuple(ObstacleBox(name, (px, sign * (WALL_SPAN + DOOR_WIDTH) / 2, WALL_HEIGHT / 2),
+                                  (door_thickness / 2, WALL_SPAN / 2, WALL_HEIGHT / 2))
+                      for name, sign in (("left", 1), ("right", -1)))
+    elif beam:
         boxes = (ObstacleBox("beam", (px, 0., py + BEAM_SIZE[2] / 2.), tuple(s / 2 for s in BEAM_SIZE)),)
     elif px:
         boxes = (ObstacleBox("post", (px, py, .81), tuple(s / 2 for s in POST_SIZE)),)
     scenario = NavigationScenario(course, (0., 0.), (gx, gy), boxes)
     model, data, scenario = build_arena_mjcf("x2", scenario, sim_dt=.002,
-                                             head_guard_radius=HEAD_RADIUS if beam else None)
+                                             head_guard_radius=HEAD_RADIUS if beam or door else None)
     reset_robot_in_mujoco(model, data, spec, yaw=start_yaw)
-    post_id = model.geom("obs_" + boxes[0].name).id if boxes else None
+    obstacles = [model.geom("obs_" + box.name).id for box in boxes]
     if boxes:
         # Use the same rounded coordinates as the compiled collision and ray geometry.
-        post_xy = model.geom_pos[post_id, :2]
+        post_xy = model.geom_pos[obstacles[0], :2]
         body_ids = np.where(model.body_rootid == model.body("pelvis").id)[0]
         colliders = np.where(np.isin(model.geom_bodyid, body_ids)
                              & ((model.geom_contype != 0) | (model.geom_conaffinity != 0)))[0].tolist()
@@ -149,10 +156,12 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
     surface_gap = float("inf")
     bypass = 0
     entered = torch.zeros(1, dtype=torch.bool)
-    cleared = not beam
+    cleared = not (beam or door)
+    early = False
+    entry_tick = exit_tick = None
     head_gap = float("inf")
     contact_link = ""
-    steps = round((BEAM_SECONDS if beam else 16.) / DT)
+    steps = round((DOOR_SECONDS if door else BEAM_SECONDS if beam else 16.) / DT)
     for t in range(steps):
         xy = data.qpos[:2]
         yaw = quat_wxyz_to_yaw_np(data.qpos[3:7])
@@ -194,15 +203,19 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
             data.ctrl[motors] = np.clip(torque, -spec.effort_limit_29, spec.effort_limit_29)
             data.ctrl[hm] = np.clip(25 * (head_target - data.qpos[hq]) - 2 * data.qvel[hv], -2.6, 2.6)
             mujoco.mj_step(model, data)
-            if boxes and np.any(data.contact.geom == post_id):
-                pair = data.contact.geom[np.any(data.contact.geom == post_id, axis=1)][0]
-                other = pair[pair != post_id][0]
-                contact_link = model.body(model.geom_bodyid[other]).name
-                collision = True
+            for ob in obstacles:
+                hit = np.any(data.contact.geom == ob, axis=1)
+                if hit.any():
+                    pair = data.contact.geom[hit][0]
+                    other = pair[pair != ob][0]
+                    contact_link = model.body(model.geom_bodyid[other]).name
+                    collision = True
+                    break
+            if collision:
                 break
         mujoco.mj_forward(model, data)
-        if boxes:
-            delta = np.abs(data.xpos[body_ids, :2] - post_xy) - model.geom_size[post_id, :2]
+        for post_id in obstacles:
+            delta = np.abs(data.xpos[body_ids, :2] - model.geom_pos[post_id, :2]) - model.geom_size[post_id, :2]
             gap = min(gap, float(np.linalg.norm(delta.clip(min=0), axis=1).min()))
             # At 50 Hz, prune using enclosing spheres. Contacts are still tested at 500 Hz.
             lower = (np.linalg.norm(data.geom_xpos[colliders] - data.geom_xpos[post_id], axis=1)
@@ -212,11 +225,24 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
                 surface_gap = min(surface_gap, dist)
         distance = (goal - batch(data.qpos[:2])).norm(dim=1)
         plan.advance(distance)
-        dyaw = quat_wxyz_to_yaw_np(data.qpos[3:7]) - yaw
+        actual_yaw = quat_wxyz_to_yaw_np(data.qpos[3:7])
+        dyaw = actual_yaw - yaw
         rate = np.arctan2(np.sin(dyaw), np.cos(dyaw)) / DT
         gz = projected_gravity_from_quat_np(data.qpos[3:7])[2]
         fallen = (gz > -.35 or data.qpos[2] < .28)
         upright = gz < -.95 and data.qpos[2] >= .58
+        if door:
+            dx = data.qpos[0] - post_xy[0]
+            rear = data.xpos[body_ids, 0].min() - post_xy[0]
+            entered, passed, ready = door_progress(
+                entered, batch(dx), batch(data.qpos[1]), batch(rear), batch(actual_yaw), door_thickness)
+            cleared = bool(passed[0])
+            if entered[0] and entry_tick is None:
+                entry_tick = t
+            if cleared and exit_tick is None:
+                exit_tick = t
+            early = bool(entered[0]) and not cleared and abs(np.sin(actual_yaw)) <= .94
+            upright = upright and bool(ready[0])
         if beam:
             entered, passed, head_margin = beam_progress(
                 entered, batch(data.body("head_pitch_link").xpos), batch(post_xy[0]),
@@ -236,8 +262,11 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
             head = data.body("head_pitch_link").xpos
             rows[-1].update(head_x=head[0], head_top=head[2] + HEAD_RADIUS, entered=int(entered[0]),
                             cleared=cleared, contact_link=contact_link)
-        if collision or fallen or success.item():
-            status = "collision" if collision else "fall" if fallen else "success"
+        if door:
+            rows[-1].update(yaw=actual_yaw, rear_margin=rear - door_thickness/2.,
+                            entered=int(entered[0]), cleared=cleared, contact_link=contact_link)
+        if collision or fallen or early or success.item():
+            status = "collision" if collision else "fall" if fallen else "early_turn" if early else "success"
             break
     with (output / "episode.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0])
@@ -260,6 +289,12 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
                        min_pelvis_m=min(r["height"] for r in rows), final_pelvis_m=rows[-1]["height"],
                        min_head_gap_m=head_gap if np.isfinite(head_gap) else None)
         summary.pop("min_link_origin_gap_m")
+    if door:
+        summary.update(door_x=summary.pop("post_x"), width=DOOR_WIDTH, thickness=door_thickness,
+                       landmark=summary.pop("bypass"), contact_link=contact_link,
+                       entered=bool(entered[0]), cleared=cleared, entry_tick=entry_tick, exit_tick=exit_tick,
+                       final_yaw_rad=float(actual_yaw))
+        summary.pop("post_y")
     (output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(summary, flush=True)
     return status
@@ -269,7 +304,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--student", type=Path, help="Nav student .pt or .onnx, otherwise run the pinned teacher")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--course", choices=("straight", "turn", "pillar", "beam"), default="straight")
+    parser.add_argument("--course", choices=("straight", "turn", "pillar", "beam", "door"), default="straight")
+    parser.add_argument("--door_thickness", type=float, default=DOOR_THICKNESS)
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--noise", action="store_true", help="Same depth holes and dropout as training")
@@ -285,7 +321,8 @@ if __name__ == "__main__":
     for i, layout in enumerate(course_layout(args.course, args.trials, args.seed)):
         folder = args.output if args.trials == 1 else args.output / f"trial_{i:03d}"
         run(folder, args.student, args.brake_at, args.contact_time, layout=layout,
-            noise=args.noise, blind=args.blind, seed=args.seed + i, course=args.course)
+            noise=args.noise, blind=args.blind, seed=args.seed + i, course=args.course,
+            door_thickness=args.door_thickness)
         results.append(dict(trial=i, **json.loads((folder / "summary.json").read_text(encoding="utf-8"))))
         with (args.output / "episodes.csv").open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=results[0])
