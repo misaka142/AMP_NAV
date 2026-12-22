@@ -52,6 +52,18 @@ def test_acquire_after_cache_full_without_reset():
     assert not m.reset(torch.tensor([True])).landmark.any()
 
 
+def test_door_uses_initial_goal_axis_on_an_angled_start():
+    net = nav.CorridorStudent()
+    obs = torch.zeros(1, 103)
+    obs[:, 94] = 6.
+    obs[:, 95], obs[:, 96] = np.cos(.045), -np.sin(.045)
+    z = torch.full((1, 40, 64), 2.1)
+    z[:, :, 29:35] = 0.
+    mark = net.observe_landmark(obs, depth_channels(z), torch.tensor([0]), net.initial(1), obs[:, 94])
+    assert mark[0, 0] == 3.
+    torch.testing.assert_close(mark[0, 2], torch.tensor(-.045))
+
+
 def test_post_side_is_relative_to_corridor_after_turn():
     net = nav.CorridorStudent()
     obs = torch.zeros(1, 103)

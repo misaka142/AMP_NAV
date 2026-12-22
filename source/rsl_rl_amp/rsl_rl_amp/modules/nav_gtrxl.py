@@ -370,8 +370,11 @@ class CorridorStudent(DoorStudent):
         return net
 
     def observe_landmark(self, obs, image, stamp, memory, front):
-        # Corridor starts along the odometry x axis. Keep the offset in goal coordinates.
-        kind, offset, _ = memory.landmark.unbind(1)
+        # Preserve the initial goal line even after crouching, turning and moving laterally.
+        kind, offset, axis = memory.landmark.unbind(1)
+        sn, cs = obs[:, 101], 1. + obs[:, 102]
+        bearing = torch.atan2(sn, cs) + torch.atan2(obs[:, 96], obs[:, 95])
+        axis = torch.where(memory.length == 0, bearing, axis)
         post_end, beam_end, door_end = self.release.unbind()
         end = torch.where(kind == DOOR_ID, door_end, torch.where(kind == BEAM_ID, beam_end, post_end))
         free = (kind == 0) | (front < offset - end)
@@ -384,13 +387,15 @@ class CorridorStudent(DoorStudent):
         distance = 1.09 * (mask * z).sum((1, 2)) / count.clamp_min(1) + .22
         col = (mask * self.columns).sum((1, 2)) / count.clamp_min(1)
         # Project the post back onto the travel axis after turning out of the door.
-        sn, cs = obs[:, 101], 1. + obs[:, 102]
+        yaw = torch.atan2(sn, cs) - axis
+        sn, cs = yaw.sin(), yaw.cos()
         y = -obs[:, 94] * (sn * obs[:, 95] + cs * obs[:, 96])
         post_y = y + sn * distance - cs * col * (distance - .22) / (1.09 * CAMERA.fx)
         side = torch.where(post_y > 0, -1., 1.)
         label = torch.where(door, DOOR_ID, torch.where(beam, BEAM_ID, torch.where(narrow, side, 0.)))
         depth = torch.where(door, door_range, torch.where(beam, beam_range, distance))
-        candidate = torch.stack((label, torch.where(label != 0, front-depth, 0.), torch.zeros_like(front)), 1)
+        along = obs[:, 94] * (cs * obs[:, 95] - sn * obs[:, 96])
+        candidate = torch.stack((label, torch.where(label != 0, along-depth, 0.), axis), 1)
         fresh = (stamp > memory.stamp) & free
         return torch.where(fresh[:, None], candidate, memory.landmark)
 
