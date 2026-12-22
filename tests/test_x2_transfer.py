@@ -13,6 +13,59 @@ from che_lab.core import x2_corridor as courses
 from rsl_rl_amp.modules import nav_gtrxl as nav
 
 
+def test_recovery_needs_a_push_continuous_balance_progress_and_completion():
+    from che_lab.core.x2_transfer import PushRecovery
+    meter = PushRecovery()
+    for _ in range(20):
+        meter.step(True, 3.)
+    assert meter.report(True)["post_push_success"] is None
+    meter.start(3.)
+    for _ in range(14):
+        meter.step(True, 2.9)
+    meter.step(False, 2.8)
+    for _ in range(14):
+        meter.step(True, 2.9)
+    assert meter.report(True)["recovery_s"] is None
+    meter.step(True, 2.9)
+    report = meter.report(True)
+    assert report["recovery_s"] == .6 and report["unstable_ticks_1s"] == 1
+    assert not report["post_push_success"] and report["recovery_progress_s"] is None
+    meter.step(True, 2.75)
+    assert meter.report(True)["recovery_progress_s"] == .62
+    assert meter.report(True)["post_push_success"]
+    assert not meter.report(False)["post_push_success"]
+
+
+def test_balance_window_can_be_maintained_without_losing_balance():
+    from che_lab.core.x2_transfer import PushRecovery
+    meter = PushRecovery()
+    meter.start(2.)
+    for _ in range(50):
+        meter.step(True, 1.7)
+    meter.step(False, 1.7)
+    report = meter.report(True)
+    assert report["unstable_ticks_1s"] == 0
+    assert report["recovery_s"] == .3 and report["push_applied"]
+    assert report["post_push_success"]
+
+
+def test_late_instability_needs_a_fresh_stable_window():
+    from che_lab.core.x2_transfer import PushRecovery
+    meter = PushRecovery()
+    meter.start(2.)
+    for _ in range(20):
+        meter.step(True, 1.7)
+    assert meter.report(True)["rebalanced_at_s"] is None
+    meter.step(False, 1.7)
+    for _ in range(14):
+        meter.step(True, 1.65)
+    assert not meter.report(True)["post_push_success"]
+    meter.step(True, 1.65)
+    report = meter.report(True)
+    assert report["post_push_success"] and report["recovery_s"] == .30
+    assert report["rebalanced_at_s"] == .72 and report["recovery_progress_s"] == .72
+
+
 def test_mixed_layout_balances_permutations_and_repeats():
     layout = course_layout("mixed", 48, 110)
     np.testing.assert_array_equal(layout, course_layout("mixed", 48, 110))

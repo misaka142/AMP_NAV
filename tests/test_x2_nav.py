@@ -238,7 +238,8 @@ class TinyEnv:
         return self.obs(), z + .1, done, done & False, {"nav": metrics}
 
 
-def test_real_teacher_labels_and_student_ppo_update(tmp_path):
+@pytest.mark.parametrize("learned", [False, "EndToEndStudent", "GoalVisualStudent"])
+def test_real_teacher_labels_and_student_ppo_update(tmp_path, learned):
     import numpy as np
     from beyondAMP.motion.motion_dataset import MotionDatasetCfg
     from che_lab.core.embodiment import get_embodiment_spec
@@ -255,8 +256,20 @@ def test_real_teacher_labels_and_student_ppo_update(tmp_path):
     assert lengths.tolist() == [15, 0] and len(seq.frames) == 4
     expected = applied_action(teacher(torch.full((2, 104), .03)), env.active_action_scale)
     torch.testing.assert_close(labels[3], expected)
-    model = NavGTrXL()
-    model.warm_start(teacher)
+    if learned:
+        from rsl_rl_amp.modules import nav_gtrxl
+        model = getattr(nav_gtrxl, learned)()
+        original = env.obs
+
+        def navigation_obs():
+            obs = original()
+            obs["policy"] = torch.cat((obs["policy"], torch.zeros(2, 2)), 1)
+            return obs
+
+        env.obs = navigation_obs
+    else:
+        model = NavGTrXL()
+        model.warm_start(teacher)
     algo = SimpleNamespace(learning_rate=1e-4, gamma=.99, lam=.95, num_mini_batches=2, num_learning_epochs=1,
                            clip_param=.2, value_loss_coef=1., entropy_coef=.001, max_grad_norm=1.)
     cfg = SimpleNamespace(algorithm=algo, amp_reward_coef=2.4, amp_discr_hidden_dims=[256, 256],
@@ -284,3 +297,27 @@ def test_real_teacher_labels_and_student_ppo_update(tmp_path):
     assert stats["episodes"] == 2 and stats["successes"] == 1
     assert torch.isfinite(torch.tensor(list(stats.values()))).all()
     assert stats["discriminator"] > 0 and not torch.equal(old, model.actor[0].weight)
+    if learned == "GoalVisualStudent":
+        # Exercise PPO telemetry with real schedules and tensor-only fixture motion.
+        from che_lab.core.x2_transfer import ImpactSchedule
+        schedule = ImpactSchedule("repeat", 2, "cpu", 86480)
+        schedule.reset(torch.arange(2))
+        step = env.step
+
+        def disturbed_step(action):
+            obs, task, _, _, info = step(action)
+            hit = schedule.step(torch.full((2,), .49))
+            done = torch.full((2,), env.common_step_counter == 120)
+            stable = torch.ones_like(done)
+            dist = torch.full((2,), 3. - env.common_step_counter * .01)
+            task += schedule.reward(stable, dist, dist + .01)
+            info["nav"].update(success=done, distance=dist, impact=hit, push_count=schedule.count.clone(),
+                               recovered=schedule.credited.clone())
+            return obs, task, done, done & False, info
+
+        env.step = disturbed_step
+        cfg.num_steps_per_env = 120
+        ppo = NavPPO(env, model, bank, snapshot, cfg)
+        stats = ppo.iteration()
+        assert stats["impulses"] == 4 and stats["second_hits"] == 2
+        assert stats["recovered_finishes"] == 2 and np.isfinite(stats["loss"])

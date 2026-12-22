@@ -3,7 +3,7 @@ import torch
 
 from .x2_beam import beam_progress
 from .x2_door import door_progress
-from .x2_nav import POST_SIZE
+from .x2_nav import POST_SIZE, course_layout
 
 CORRIDOR_SECONDS = 48.
 MIXED_SECONDS = 68.
@@ -39,7 +39,8 @@ class CorridorMeter:
 def milestones(stages, landmarks):
     ticks = {name + "_tick": next((t for t, s in enumerate(stages) if s >= i), "")
              for i, name in enumerate(STAGES, 1)}
-    ticks["bypass"] = next((int(k) for k in landmarks if abs(k) == 1), 0)
+    if landmarks is not None:
+        ticks["bypass"] = next((int(k) for k in landmarks if abs(k) == 1), 0)
     return ticks
 
 
@@ -53,13 +54,30 @@ class MixedMeter:
     def __init__(self, layout, thickness):
         self.layout = layout
         self.thickness = thickness
-        positions = layout[:, [3,5,7,9]]
-        self.order = positions.masked_fill(positions == 0, float("inf")).argsort(1)
-        self.count = (positions > 0).sum(1)
+        self.routes = None
+        self.order, self.count = self._indices(layout)
         self.stage = torch.zeros_like(self.count)
         self.early = torch.zeros_like(self.stage, dtype=torch.bool)
 
+    @staticmethod
+    def _indices(layout):
+        positions = layout[:, [3, 5, 7, 9]]
+        return positions.masked_fill(positions == 0, float("inf")).argsort(1), (positions > 0).sum(1)
+
+    def prepare_routes(self, seed):
+        """Training only. Precompute routes so asynchronous resets stay on the GPU."""
+        n = len(self.layout)
+        # Draw complete blocks of 12 so even small batches encounter repeated posts.
+        layouts = course_layout("mixed", 12 * n, seed)
+        self.routes = torch.as_tensor(layouts, device=self.layout.device).view(n, 12, -1)
+        self.episode = torch.arange(n, device=self.layout.device)
+
     def reset(self, ids):
+        if self.routes is not None:
+            selected = self.routes[ids, self.episode[ids] % self.routes.shape[1]]
+            self.layout[ids] = selected
+            self.order[ids], self.count[ids] = self._indices(selected)
+            self.episode[ids] += 1
         self.stage[ids] = 0
         self.early[ids] = False
 

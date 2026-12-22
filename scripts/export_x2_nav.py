@@ -1,4 +1,4 @@
-"""Export and check a one-robot X2 policy with explicit recurrent and landmark state."""
+"""Export and check a one-robot X2 policy with explicit recurrent state."""
 import argparse
 from hashlib import sha256
 import json
@@ -14,20 +14,18 @@ for pkg in ("che_lab", "rsl_rl_amp"):
 
 from che_lab.core.embodiment import get_embodiment_spec
 from che_lab.core.x2_nav import TASK, STATE_DIM, applied_action
-from rsl_rl_amp.modules.nav_gtrxl import Memory, navigation_model
-
-INPUTS = ["state", "image", "capture_tick", "reset", *Memory._fields]
-OUTPUTS = ["action", *["next_" + name for name in Memory._fields]]
+from rsl_rl_amp.modules.nav_gtrxl import EndToEndStudent, navigation_model
 
 
 class PolicyStep(torch.nn.Module):
     def __init__(self, policy):
         super().__init__()
         self.policy = policy
+        self.memory_type = type(policy.initial(1))
         self.register_buffer("scale", torch.tensor(get_embodiment_spec("x2", 29).active_action_scale)[None])
 
     def forward(self, state, image, capture_tick, reset, *cache):
-        memory = Memory(*cache).reset(reset)
+        memory = self.memory_type(*cache).reset(reset)
         raw, _, memory = self.policy(state, image, capture_tick, memory)
         return (applied_action(raw, self.scale), *memory)
 
@@ -111,15 +109,19 @@ def export(checkpoint, out, trace=None, reference=None):
     out.mkdir(parents=True, exist_ok=True)
     file = out / "x2_nav.onnx"
     ref = model.initial(1)
+    input_names = ["state", "image", "capture_tick", "reset", *ref._fields]
+    output_names = ["action", *["next_" + name for name in ref._fields]]
     first = next(samples(trace))[:4]
-    torch.onnx.export(step, (*first, *ref), file, input_names=INPUTS, output_names=OUTPUTS,
+    torch.onnx.export(step, (*first, *ref), file, input_names=input_names, output_names=output_names,
                       opset_version=17, dynamo=False)
     onnx.checker.check_model(str(file))
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 1
     session = ort.InferenceSession(str(file), opts, providers=["CPUExecutionProvider"])
     runtime = [x.numpy() for x in ref]
-    errors = dict.fromkeys(OUTPUTS, 0.)
+    if [v.name for v in session.get_inputs()] != input_names:
+        raise ValueError("Missing or unexpected policy inputs in ONNX")
+    errors = dict.fromkeys(output_names, 0.)
     recorded_error = 0.
     fp32_error = 0.
     tf32_error = 0.
@@ -127,8 +129,8 @@ def export(checkpoint, out, trace=None, reference=None):
     for *packet, recorded in samples(trace):
         action, *ref = step(*packet, *ref)
         inputs = [x.numpy() for x in packet] + runtime
-        predicted, *runtime = session.run(None, dict(zip(INPUTS, inputs)))
-        for name, a, b in zip(OUTPUTS, (action, *ref), (predicted, *runtime)):
+        predicted, *runtime = session.run(None, dict(zip(input_names, inputs)))
+        for name, a, b in zip(output_names, (action, *ref), (predicted, *runtime)):
             err = float(np.max(np.abs(a.numpy() - b)))
             errors[name] = max(errors[name], err)
             if not np.isfinite(err) or err > 1e-4:
@@ -152,7 +154,8 @@ def export(checkpoint, out, trace=None, reference=None):
         report.update(cuda_tf32_vs_recorded=tf32_error, cuda_fp32_vs_cpu=fp32_error,
                       trace_sha256=cuda["trace_sha256"], original_batch=cuda["batch"])
     signature = {v.name: [v.type, v.shape] for v in session.get_inputs()}
-    info = dict(meta, step_inputs=signature, step_outputs=OUTPUTS, batch=1,
+    info = dict(meta, step_inputs=signature, step_outputs=output_names, batch=1,
+                model_type=type(model).__name__, end_to_end=isinstance(model, EndToEndStudent),
                 initial="all zeros except stamp=-1, reset before first step of each episode",
                 image_input="normalized axial depth and validity, repeat the capture tick on stale frames",
                 outputs="clipped normalized actions, target=default_position + action_scale * action",

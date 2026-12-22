@@ -5,9 +5,49 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from che_lab.core.x2_nav import CAMERA, STATE_DIM, ankle_brake, course_steering
-from che_lab.core.x2_beam import BEAM_ID, LOW_HEIGHT, LOW_SPEED, beam_fraction, beam_view
+from che_lab.core.x2_nav import BODY_DIM, CAMERA, STATE_DIM, ankle_brake, course_steering
+from che_lab.core.x2_beam import BEAM_ID, LOW_HEIGHT, LOW_SPEED, beam_fraction, beam_view, crouch_recovery
+from che_lab.core.x2_table import TABLE_ID, LENGTH_RANGE, table_fraction, table_view
 from che_lab.core.x2_door import DOOR_ID, door_features, door_view
+
+
+class VisualMemory(NamedTuple):
+    """Only causal visual state crosses the end-to-end inference boundary."""
+    cache: torch.Tensor
+    length: torch.Tensor
+    feature: torch.Tensor
+    stamp: torch.Tensor
+
+    def detach(self):
+        return VisualMemory(*(x.detach() for x in self))
+
+    def select(self, ids):
+        return VisualMemory(*(x[ids] for x in self))
+
+    def reset(self, done):
+        return VisualMemory(self.cache.masked_fill(done[:, None, None, None], 0),
+                            self.length.masked_fill(done, 0),
+                            self.feature.masked_fill(done[:, None], 0),
+                            self.stamp.masked_fill(done, -1))
+
+
+class ReferenceMemory(NamedTuple):
+    """A persistent sensor token alongside the sliding attention window."""
+    cache: torch.Tensor
+    length: torch.Tensor
+    feature: torch.Tensor
+    stamp: torch.Tensor
+    reference: torch.Tensor
+
+    def detach(self):
+        return ReferenceMemory(*(x.detach() for x in self))
+
+    def select(self, ids):
+        return ReferenceMemory(*(x[ids] for x in self))
+
+    def reset(self, done):
+        return ReferenceMemory(*VisualMemory(*self[:4]).reset(done),
+                               self.reference.masked_fill(done[:, None], 0))
 
 
 class Memory(NamedTuple):
@@ -123,10 +163,11 @@ class NavGTrXL(nn.Module):
             past = memory.cache[:, i]
             caches.append(torch.cat((past[:, 1:], x[:, None]), 1))
             x = layer(x, past, valid)
-        return Memory(torch.where(fresh[:, None, None, None], torch.stack(caches, 1), memory.cache),
-                      (memory.length + fresh.long()).clamp_max(self.history),
-                      torch.where(fresh[:, None], x, memory.feature),
-                      torch.where(fresh, stamp, memory.stamp), memory.landmark)
+        return memory._replace(
+            cache=torch.where(fresh[:, None, None, None], torch.stack(caches, 1), memory.cache),
+            length=(memory.length + fresh.long()).clamp_max(self.history),
+            feature=torch.where(fresh[:, None], x, memory.feature),
+            stamp=torch.where(fresh, stamp, memory.stamp))
 
     def forward(self, obs, image, stamp, memory):
         obs = obs[:, :STATE_DIM]
@@ -137,6 +178,137 @@ class NavGTrXL(nn.Module):
 
     def distribution(self, mean):
         return torch.distributions.Normal(mean, self.log_std.clamp(-4., -.5).exp())
+
+
+class EndToEndStudent(NavGTrXL):
+    """One trainable depth-to-joint policy. No obstacle or posture state."""
+
+    def __init__(self):
+        super().__init__()
+        inputs = STATE_DIM + 2 + self.width
+        self.fuse = nn.Linear(inputs, self.width)
+        self.actor = mlp(BODY_DIM + 2, 29)
+        self.goal = nn.Sequential(nn.Linear(1, 32), nn.Tanh(), nn.Linear(32, 256))
+        nn.init.zeros_(self.goal[-1].weight)
+        nn.init.zeros_(self.goal[-1].bias)
+        self.navigation = nn.Sequential(nn.Linear(inputs, 128), nn.ELU(), nn.Linear(128, 256))
+        self.critic = mlp(inputs, 1)
+
+    def initial(self, batch):
+        empty = self.log_std.new_zeros
+        length = self.lags.new_zeros(batch)
+        return VisualMemory(empty(batch, len(self.layers), self.history, self.width),
+                            length, empty(batch, self.width), length - 1)
+
+    @classmethod
+    @torch.no_grad()
+    def transfer(cls, expert):
+        """Copy neural weights once. The expert and its geometry never enter the student."""
+        if not isinstance(expert, RobustStudent):
+            raise ValueError("Distillation requires a mixed RobustStudent expert")
+        net = cls().to(expert.log_std.device)
+        net.encoder.load_state_dict(expert.encoder.state_dict())
+        net.layers.load_state_dict(expert.layers.state_dict())
+        net.fuse.weight.zero_()
+        net.fuse.weight[:, :STATE_DIM] = expert.fuse.weight[:, :STATE_DIM]
+        net.fuse.weight[:, STATE_DIM+2:] = expert.fuse.weight[:, STATE_DIM:]
+        net.fuse.bias.copy_(expert.fuse.bias)
+        net.actor[2:].load_state_dict(expert.actor[2:].state_dict())
+        src = expert.actor[0]
+        # Preserve the learned response to yaw error using the measured relative
+        # heading. The visual branch can change that response during a turn.
+        net.actor[0].weight.copy_(src.weight[:, :BODY_DIM+2])
+        # Constant nominal walking bias only. No distance bins or brake schedule.
+        net.actor[0].bias.copy_(src.bias + src.weight[:, -1])
+        net.navigation[-1].weight.mul_(.01)
+        net.navigation[-1].bias.zero_()
+        return net
+
+    def forward(self, obs, image, stamp, memory):
+        if image is not None:
+            memory = self.remember(obs, image, stamp, memory)
+        features = torch.cat((obs, memory.feature), 1)
+        fast, goal_x = self.feedback_inputs(obs)
+        hidden = self.actor[0](fast) + self.navigation(features) + self.goal(goal_x)
+        return self.actor[1:](hidden), self.critic(features.detach()).squeeze(-1), memory
+
+    @staticmethod
+    def feedback_inputs(obs):
+        # Forward component of the relative goal, without thresholds or speed commands.
+        return (torch.cat((obs[:, :BODY_DIM], obs[:, STATE_DIM:]), 1),
+                obs[:, BODY_DIM:BODY_DIM+1] * obs[:, BODY_DIM+1:BODY_DIM+2])
+
+
+class GoalVisualStudent(EndToEndStudent):
+    """Joint policy with a learned low-rank interaction between vision, motion and goal."""
+
+    rank = 12
+    channels = 3
+    directions = 10
+    inertial = 48
+
+    def __init__(self):
+        super().__init__()
+        self.actor = mlp(BODY_DIM, 29)
+        self.navigation = nn.Linear(STATE_DIM + 2 + self.width, 256, bias=False)
+        self.scene = nn.Linear(96, self.channels, bias=False)
+        self.imu = nn.Linear(2, self.inertial)
+        self.knots = nn.Parameter(torch.linspace(-1., 5., 121))
+        self.log_scale = nn.Parameter(torch.tensor(20.).log())
+        width = self.rank * (self.directions + self.inertial)
+        self.goal = nn.Linear(len(self.knots), width, bias=False)
+        self.visual = nn.Linear(len(self.knots), width * self.channels, bias=False)
+        self.decode = nn.Linear(self.rank, 256 + 29, bias=False)
+
+    def initial(self, batch):
+        return ReferenceMemory(*super().initial(batch), self.log_std.new_zeros(batch, 3 + self.channels))
+
+    @staticmethod
+    def goal_frame(obs):
+        c, s = 1 + obs[:, 102], obs[:, 101]
+        x, y = obs[:, 95], obs[:, 96]
+        return torch.stack((obs[:, 94], c*x - s*y, s*x + c*y), 1)
+
+    def remember(self, obs, image, stamp, memory):
+        first = (memory.length == 0) & (stamp > memory.stamp)
+        # Pool over the whole image. The projection is learned from paired observations.
+        token = torch.cat((self.goal_frame(obs), self.scene(image.mean(-1).flatten(1))), 1)
+        updated = super().remember(obs, image, stamp, memory)
+        return updated._replace(reference=torch.where(first[:, None], token, memory.reference))
+
+    def basis(self, x):
+        # Trainable linear spline features. Extend the end values outside the fit interval.
+        z = x.clamp(self.knots[0], self.knots[-1])
+        return F.relu(1. - (z[:, None] - self.knots).abs() * self.log_scale.exp())
+
+    def inputs(self, obs, reference):
+        # Express the relative goal in the frame of the first observed goal direction.
+        d0, c0, s0 = reference[:, :3].unbind(1)
+        c, s = 1. + obs[:, 102], obs[:, 101]
+        sn, cs = s*c0 - c*s0, c*c0 + s*s0
+        dx, dy = (obs[:, 94:95] * obs[:, 95:97]).unbind(1)
+        along, cross = cs*dx - sn*dy, sn*dx + cs*dy
+        features = torch.stack((torch.ones_like(sn), sn, 1.-cs, cross, dy,
+                                torch.tanh(3.*cross), torch.tanh(6.*cross),
+                                torch.tanh(2.*dy), torch.tanh(4.*dy), torch.tanh(2.*sn)), 1)
+        imu = F.relu(self.imu(torch.stack((obs[:, 3], obs[:, 1] * 4.), 1)))
+        return along, d0-along, torch.cat((features, imu), 1)
+
+    def condition(self, obs, reference):
+        along, travel, features = self.inputs(obs, reference)
+        goal = self.goal(self.basis(along))
+        visual = self.visual(self.basis(travel)).reshape(-1, self.channels, goal.shape[-1])
+        fused = goal + (reference[:, 3:, None] * visual).sum(1)
+        latent = (fused.reshape(-1, self.rank, features.shape[-1]) * features[:, None]).sum(2)
+        return self.decode(latent).split((256, 29), 1)
+
+    def forward(self, obs, image, stamp, memory):
+        if image is not None:
+            memory = self.remember(obs, image, stamp, memory)
+        features = torch.cat((obs, memory.feature), 1)
+        hidden, residual = self.condition(obs, memory.reference)
+        hidden = self.actor[0](obs[:, :BODY_DIM]) + hidden + .02 * self.navigation(features)
+        return self.actor[1:](hidden) + residual, self.critic(features.detach()).squeeze(-1), memory
 
 
 class WalkStopStudent(NavGTrXL):
@@ -270,8 +442,13 @@ class CourseStudent(WalkStopStudent):
         if hasattr(self, "duck_projection"):
             # Front is reconstructed from the goal and odometry, offset from depth.
             blend = beam_fraction(front - offset) * (kind == BEAM_ID).float()
+            if robust:
+                blend = torch.where(kind == TABLE_ID, table_fraction(front - offset), blend)
             heading = torch.lerp(heading, torch.stack((sn, cs-1.), 1), blend[:, None])
             turn = turn * (1. - blend)
+            if robust:
+                # Compensate the rightward drift of this gait during the approach only.
+                lateral = lateral + .14 * ((kind == TABLE_ID) & (front - offset > .60))
             lateral = torch.lerp(lateral, ((sn * dx + cs * dy) * .24).clamp(-.06, .06), blend)
         fast = torch.cat((obs[:, :94], heading, self.basis(state)), 1)
         fused = torch.cat((state, memory.feature), 1)
@@ -279,7 +456,10 @@ class CourseStudent(WalkStopStudent):
         hidden = self.actor[0](fast) + steer
         if hasattr(self, "duck_projection"):
             crouch = (.64 - (.64 - LOW_HEIGHT) * blend <= .52).float()
-            hidden = hidden + F.linear(torch.stack((blend, crouch), 1), self.duck_projection)
+            # The transferred column jointly scales the speed and pelvis-height
+            # offsets. At full blend this requests .458 m and .329 m/s.
+            depth = 1.07 * blend if robust else blend
+            hidden = hidden + F.linear(torch.stack((depth, crouch), 1), self.duck_projection)
         stale = ((state[:, 100] < 0.) | (state[:, 100] > .45)) if robust else None
         brake = ankle_brake(state, stale)[:, None]
         if hasattr(self, "door_projection"):
@@ -302,8 +482,13 @@ class CourseStudent(WalkStopStudent):
             # Reuse the learned standing response if the stream stops.
             standing = torch.cat((obs[:, :94], torch.zeros_like(heading),
                                   self.basis(torch.zeros_like(state))), 1)
-            hidden = torch.where(stale[:, None], self.actor[0](standing), hidden)
+            # A lost frame under an overhead obstacle must not command an immediate rise.
+            hidden = torch.where((stale & (blend == 0))[:, None], self.actor[0](standing), hidden)
+            brake = brake * (1. - blend[:, None])
         action = self.actor[1:](hidden + .02 * self.adaptation(fused)) + brake * self.ankles
+        if robust:
+            overhead = (kind == BEAM_ID) | (kind == TABLE_ID)
+            action = action + (overhead * crouch_recovery(state))[:, None] * self.hips
         if hasattr(self, "door_projection"):
             action = self.tuck(action, (fraction * active)[:, None])
         return action, self.critic(fused.detach()).squeeze(-1), memory
@@ -430,6 +615,9 @@ class RobustStudent(CorridorStudent):
     def __init__(self):
         super().__init__()
         self.register_buffer("post_lead", torch.tensor(.54))
+        hips = torch.zeros(29)
+        hips[[0, 6]] = 1. / .25
+        self.register_buffer("hips", hips, persistent=False)
 
     @classmethod
     def transfer(cls, base, teacher=None):
@@ -474,11 +662,21 @@ class RobustStudent(CorridorStudent):
         target = torch.where(refine, torch.lerp(old[:,3], shift, .26), shift)
         center_y = torch.where(update, target.clamp(-.14, .14), old[:,3])
         new = update & ~refine
-        return torch.stack((torch.where(new, DOOR_ID, label),
-                            torch.where(new, along - cs*face - .24, offset), axis, center_y), 1)
+        proposal = torch.stack((torch.where(new, DOOR_ID, label),
+                                torch.where(new, along - cs*face - .24, offset), axis, center_y), 1)
+        table, face = table_view(image)
+        acquire = table & free & (stamp > memory.stamp)
+        estimate = torch.stack((torch.full_like(face, TABLE_ID), along - face, axis, center_y), 1)
+        proposal = torch.where(acquire[:, None], estimate, proposal)
+        hold = (old[:, 0] == TABLE_ID) & (along - old[:, 1] >= -LENGTH_RANGE[1] - .85)
+        return torch.where(hold[:, None], old, proposal)
 
 
 def navigation_model(saved=None):
+    if saved is not None and "scene.weight" in saved["model"]:
+        return GoalVisualStudent()
+    if saved is not None and "navigation.0.weight" in saved["model"]:
+        return EndToEndStudent()
     if saved is not None and "post_lead" in saved["model"]:
         return RobustStudent()
     if saved is not None and "release" in saved["model"]:

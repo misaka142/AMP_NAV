@@ -3,6 +3,7 @@ import torch
 from torch.nn import functional as F
 
 from che_lab.core.x2_nav import applied_action
+from rsl_rl_amp.modules.nav_gtrxl import EndToEndStudent
 from rsl_rl_amp.modules.amp_discriminator import AMPDiscriminator, AMPHistory
 from rsl_rl_amp.storage.nav_sequence import Recorder
 
@@ -14,7 +15,81 @@ def optimize(loss, optimizer, parameters, limit=1.):
     optimizer.step()
 
 
-def imitate(model, optimizer, sequence, labels, lengths, scale, steps=50):
+def initialize_goal(model, states, labels, lengths, scale):
+    """Warm-start on straight demonstrations, using only the accepted joint targets.
+
+    Fit a small part of the first layer before joint image/sequence training.
+    The bounded batch avoids storing a second copy of a long rollout on the GPU.
+    """
+    valid = torch.arange(len(states), device=states.device)[:, None] < lengths
+    ids = valid.flatten().nonzero().flatten()
+    if not len(ids):
+        raise ValueError("No successful demonstrations for goal initialization")
+    if len(ids) > 4096:
+        ids = ids[torch.linspace(0, len(ids)-1, 4096, device=ids.device).long()]
+    target = labels.flatten(0, 1)[ids]
+    with torch.no_grad():
+        fast, x = model.feedback_inputs(states.flatten(0, 1)[ids])
+        hidden = model.actor[0](fast)
+        if not (torch.isfinite(target).all() and torch.isfinite(hidden).all() and torch.isfinite(x).all()):
+            raise ValueError("Nonfinite goal initialization data")
+        layer = model.goal[0]
+        centers = torch.linspace(x.min(), x.max(), layer.out_features, device=x.device)
+        slope = (centers[1] - centers[0]).clamp_min(.01).reciprocal()
+        layer.weight.fill_(slope)
+        layer.bias.copy_(-centers * slope)
+        features = model.goal[:2](x)
+    projection = model.goal[-1]
+    params = list(projection.parameters())
+    optimizer = torch.optim.LBFGS(params, max_iter=60, line_search_fn="strong_wolfe")
+
+    def error():
+        pred = model.actor[1:](hidden + projection(features))
+        return F.mse_loss(applied_action(pred, scale), target)
+
+    def closure():
+        optimizer.zero_grad(set_to_none=True)
+        loss = error() + 1.e-4 * projection.weight.square().sum()
+        loss.backward(inputs=params)
+        return loss
+
+    before = error().item()
+    optimizer.step(closure)
+    after = error().item()
+    if not torch.isfinite(torch.tensor(after)):
+        raise FloatingPointError("Nonfinite goal initialization loss")
+    return dict(samples=len(ids), before=before, after=after)
+
+
+PREVIEW_STEPS = 25  # half a second at 50 Hz
+PREVIEW_WEIGHT = .1
+
+
+def visual_preview(model, head, sequence, labels, lengths, steps):
+    """Learn impending joint actions from pixels alone. Future samples are labels only."""
+    times = [t for t in sequence.frames if t + PREVIEW_STEPS < len(labels)]
+    if not times:
+        return 0.
+    ticks = torch.tensor(times, device=labels.device)
+    stamps = sequence.stamp[ticks]
+    fresh = (stamps >= 0) & ((ticks[:, None] == 0) | (stamps > sequence.stamp[(ticks-1).clamp_min(0)]))
+    valid = fresh & (ticks[:, None] + PREVIEW_STEPS < lengths)
+    count = valid.sum().clamp_min(1) * labels.shape[-1]
+    total = labels.new_zeros(())
+    for start in range(0, len(times), steps):
+        chunk = slice(start, start+steps)
+        mask = valid[chunk]
+        frames = torch.stack([sequence.frames[t] for t in times[chunk]])[mask]
+        if not len(frames):
+            continue
+        target = labels[ticks[chunk] + PREVIEW_STEPS][mask]
+        loss = F.mse_loss(head(model.encoder(frames)), target, reduction="sum") / count
+        (PREVIEW_WEIGHT * loss).backward()
+        total += loss.detach()
+    return total.item()
+
+
+def imitate(model, optimizer, sequence, labels, lengths, scale, steps=50, *, preview=None):
     """Only accepted first episodes. Shuffle streams, never shuffle individual ticks."""
     ids = torch.where(lengths > 0)[0]
     if not len(ids):
@@ -36,9 +111,13 @@ def imitate(model, optimizer, sequence, labels, lengths, scale, steps=50):
         loss = F.mse_loss(prediction[mask], labels[start:end, ids][mask], reduction="sum") / count
         loss.backward()
         total += loss.detach()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+    parameters = list(model.parameters())
+    if preview is not None:
+        future = visual_preview(model, preview, sequence, labels, lengths, steps)
+        parameters.extend(preview.parameters())
+    torch.nn.utils.clip_grad_norm_(parameters, 1., error_if_nonfinite=True)
     optimizer.step()
-    return total.item()
+    return total.item() if preview is None else (total.item(), future)
 
 
 def gae(rewards, values, dones, bootstrap, gamma, lam):
@@ -102,7 +181,9 @@ class NavPPO:
             logp.append(dist.log_prob(action).sum(-1))
             values.append(value)
             before = self.normalize(self.history.state())
-            self.obs, task, term, timeout, info = e.step(action)
+            # Match ONNX before actuator delay. Keep the original Gaussian sample for PPO.
+            command = applied_action(action, e.active_action_scale) if isinstance(self.model, EndToEndStudent) else action
+            self.obs, task, term, timeout, info = e.step(command)
             done = term | timeout
             recorder.finish_step(done)
             self.memory = self.memory.reset(done)
@@ -114,8 +195,12 @@ class NavPPO:
             gate = ok.float() * torch.exp(-m["slip"] * 2.)
             reward, _, _ = self.disc.predict_amp_reward(before, after, task, style_weight=gate)
             rewards.append(reward.reshape(-1))
-            metrics.append(torch.stack((m["success"].float(), done.float(), m["distance"], m["slip"],
-                                        m["contacts"].float(), m["waist_limit"].float()), 1))
+            stats = [m["success"].float(), done.float(), m["distance"], m["slip"],
+                     m["contacts"].float(), m["waist_limit"].float()]
+            if "impact" in m:
+                stats.extend((m["impact"].float(), (m["impact"] & (m["push_count"] == 2)).float(),
+                              (m["success"] & m["recovered"]).float()))
+            metrics.append(torch.stack(stats, 1))
         _, bootstrap, _ = self.model(self.obs["policy"], self.obs["depth"], self.obs["stamp"], self.memory)
         seq = recorder.sequence()
         cfg = self.cfg.algorithm
@@ -144,7 +229,11 @@ class NavPPO:
                 loss = policy + cfg.value_loss_coef * critic - cfg.entropy_coef * dist.entropy().sum(-1).mean()
                 optimize(loss, self.opt, self.model.parameters(), cfg.max_grad_norm)
                 losses.append(loss.detach())
-        return dict(loss=torch.stack(losses).mean().item(), discriminator=self.update_style(pairs),
+        impacts = {}
+        if metrics.shape[1] == 9:
+            impacts = dict(impulses=int(metrics[:, 6].sum()), second_hits=int(metrics[:, 7].sum()),
+                           recovered_finishes=int(metrics[:, 8].sum()))
+        return dict(loss=torch.stack(losses).mean().item(), discriminator=self.update_style(pairs), **impacts,
                     successes=int(metrics[:, 0].sum()), episodes=int(metrics[:, 1].sum()),
                     distance=metrics[:, 2].mean().item(), slip=metrics[:, 3].mean().item(),
                     contacts=metrics[:, 4].mean().item(), waist_limit=metrics[:, 5].mean().item())

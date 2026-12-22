@@ -14,6 +14,15 @@ LOW_SPEED = .34
 BEAM_ID = 2.
 
 
+def crouch_recovery(state):
+    """Bilateral hip pitch correction (rad) for excessive forward rotation."""
+    # Projected gravity x is the tilt sine. Gyro channels are scaled by 1/4.
+    tilt = state[:, 3]
+    predicted = tilt + .05 * 4. * state[:, 1]
+    gate = ((tilt - .25) / .04).clamp(0., 1.)
+    return gate * (.65 * (predicted - .29)).clamp(0., .12)
+
+
 def beam_fraction(remaining):
     """Distance ramps relative to beam centre, including clearance for trailing limbs."""
     enter = (1.24 - remaining) / .50

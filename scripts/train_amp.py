@@ -26,8 +26,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train CHE Humanoid Multi-Posture AMP / Perceptive Navigation Policy.")
     parser.add_argument("--task", type=str, default="CHE-G1-AMP-Vel-v0", help="Registered CHE Gym task ID.")
     parser.add_argument("--num_envs", type=int, help="Parallel environments (64 for head depth, otherwise 4096).")
-    parser.add_argument("--nav_stage", choices=("bc", "ppo", "eval"), default="bc")
-    parser.add_argument("--nav_course", choices=("straight", "turn", "pillar", "beam", "door", "corridor", "mixed"), default="straight")
+    parser.add_argument("--nav_stage", choices=("bc", "distill", "ppo", "eval"), default="bc")
+    parser.add_argument("--end_to_end", action="store_true", help="Require a learned depth-to-joint student")
+    parser.add_argument("--offset_beam", action="store_true", help="Use offset targets in the X2 beam course")
+    parser.add_argument("--nav_expert", help="Mixed RobustStudent .pt used only to generate distillation targets")
+    parser.add_argument("--nav_course", choices=("straight", "turn", "pillar", "beam", "door", "corridor", "mixed", "table"), default="straight")
+    parser.add_argument("--dynamics", choices=("off", "wide", "grip"), default="off",
+                        help="X2 Nav physics randomization with a default single velocity perturbation")
+    parser.add_argument("--push_profile", default="default",
+                        choices=("default", "warmup", "challenge", "lateral", "diagonal", "repeat"),
+                        help="Replace the default push in end-to-end X2 beam PPO or evaluation")
     parser.add_argument("--sim2real", choices=("off", "field", "stress"), default="off")
     parser.add_argument("--door_thickness", type=float, help="Jamb depth in metres. Does not change policy inputs.")
     parser.add_argument("--nav_blind", action="store_true", help="Eval only: mask depth to test visual dependence")
@@ -50,6 +58,23 @@ def main() -> None:
     parser = build_arg_parser()
     args_cli = parser.parse_args()
     navigation = args_cli.task == "CHE-X2-Nav-GTrXL-v0"
+    if args_cli.nav_stage == "distill":
+        args_cli.end_to_end = True
+        if not args_cli.nav_expert:
+            parser.error("Use --nav_expert with a mixed RobustStudent .pt for distillation")
+    elif args_cli.nav_expert:
+        parser.error("--nav_expert is only used for distillation")
+    if args_cli.end_to_end and (not navigation or args_cli.nav_stage == "bc" or args_cli.nav_early_return):
+        parser.error("Use --end_to_end with X2 GTrXL distill, ppo or eval without legacy steering options")
+    if args_cli.end_to_end and args_cli.nav_stage != "distill" and not args_cli.resume_ckpt:
+        parser.error("Use --resume_ckpt with a distilled end-to-end student")
+    if args_cli.dynamics != "off" and not navigation:
+        parser.error("--dynamics requires X2 GTrXL navigation")
+    if args_cli.push_profile != "default" and not (
+            args_cli.end_to_end and args_cli.nav_course == "beam" and args_cli.nav_stage in ("ppo", "eval")):
+        parser.error("Impact profiles require --end_to_end --nav_course beam and --nav_stage ppo or eval")
+    if args_cli.offset_beam and (not args_cli.end_to_end or args_cli.nav_course != "beam"):
+        parser.error("--offset_beam requires an end-to-end X2 beam run")
     if navigation and not args_cli.enable_cameras:
         parser.error("X2 GTrXL requires --enable_cameras")
     if navigation and args_cli.nav_stage == "bc" and args_cli.nav_course != "straight":
@@ -88,6 +113,22 @@ def main() -> None:
     env_cfg.seed = args_cli.seed
 
     agent_cfg = runner_factory()
+    if args_cli.end_to_end:
+        agent_cfg.experiment_name = "che_x2_nav_e2e"
+        agent_cfg.policy.class_name = "EndToEndStudent"
+        if args_cli.resume_ckpt:
+            prior = torch.load(args_cli.resume_ckpt, map_location="cpu", weights_only=True)
+            if "scene.weight" in prior["model"]:
+                agent_cfg.policy.class_name = "GoalVisualStudent"
+            del prior
+        elif args_cli.nav_course == "beam":
+            agent_cfg.policy.class_name = "GoalVisualStudent"
+        env_cfg.end_to_end = True
+        env_cfg.distill = args_cli.nav_stage == "distill"
+        env_cfg.offset_beam = args_cli.offset_beam
+        env_cfg.resample_mixed = args_cli.nav_stage == "ppo" and args_cli.nav_course == "mixed"
+        if args_cli.nav_stage == "distill" and args_cli.nav_course == "straight":
+            agent_cfg.algorithm.learning_rate = 1.e-5
     if navigation and args_cli.nav_stage == "ppo":
         agent_cfg.algorithm.learning_rate = 1.e-5
         agent_cfg.policy.init_noise_std = .03
@@ -103,10 +144,13 @@ def main() -> None:
     if navigation:
         from rsl_rl_amp.runners.nav_runner import run_navigation
         from che_lab.core.x2_beam import BEAM_SECONDS, LOOK_UP
+        from che_lab.core.x2_table import TABLE_SECONDS
         from che_lab.core.x2_door import DOOR_SECONDS
         from che_lab.core.x2_corridor import CORRIDOR_SECONDS, MIXED_SECONDS
         from che_lab.core.x2_transfer import PROFILES
         env_cfg.sim2real = args_cli.sim2real
+        env_cfg.dynamics = args_cli.dynamics
+        env_cfg.push_profile = args_cli.push_profile
         if env_cfg.sim2real != "off":
             noise = PROFILES[env_cfg.sim2real]
             env_cfg.depth_delay = noise["delay"]
@@ -114,7 +158,8 @@ def main() -> None:
         env_cfg.brake_at = args_cli.brake_at
         env_cfg.course = args_cli.nav_course
         env_cfg.blind = args_cli.nav_blind
-        durations = {"beam": BEAM_SECONDS, "door": DOOR_SECONDS, "corridor": CORRIDOR_SECONDS, "mixed": MIXED_SECONDS}
+        durations = {"beam": BEAM_SECONDS, "door": DOOR_SECONDS, "corridor": CORRIDOR_SECONDS,
+                     "mixed": MIXED_SECONDS, "table": TABLE_SECONDS}
         if env_cfg.course in durations:
             env_cfg.episode_length_s = durations[env_cfg.course]
             if env_cfg.course == "corridor":
@@ -124,8 +169,8 @@ def main() -> None:
             if args_cli.door_thickness is not None:
                 env_cfg.door_thickness = args_cli.door_thickness
             env_cfg.head_pitch = LOOK_UP
-        elif args_cli.resume_ckpt:
-            prior = torch.load(args_cli.resume_ckpt, map_location="cpu", weights_only=True)
+        elif args_cli.resume_ckpt or args_cli.nav_expert:
+            prior = torch.load(args_cli.resume_ckpt or args_cli.nav_expert, map_location="cpu", weights_only=True)
             env_cfg.head_pitch = prior["meta"].get("head_pitch", 0.)
             del prior
         env_cfg.robot_cfg.init_state.joint_pos["head_pitch_joint"] = env_cfg.head_pitch

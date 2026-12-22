@@ -20,12 +20,22 @@ GOAL_RADIUS = .28
 POST_SIZE = (.30, .30, 1.60)
 
 
-def course_layout(course, n, seed):
+def course_layout(course, n, seed, *, distill=False, offset_beam=False):
     """Goal x/y, yaw, obstacle x/y. Corridor appends beam x, underside and door x."""
     rng = np.random.default_rng(seed)
+    if offset_beam and course != "beam":
+        raise ValueError("Offset goals require the beam course")
+    if course == "beam" and distill:
+        pairs = course_layout(course, (n + 1) // 2, seed, offset_beam=offset_beam)
+        return np.repeat(pairs, 2, axis=0)[:n]
     layout = np.zeros((n, 5), dtype=np.float32)
     layout[:, 0] = 3.
-    if course == "turn":
+    if course == "straight" and distill:
+        # Include the 3 m test and distances on both sides of the first beam course.
+        layout[:, 0] = rng.uniform(2.4, 4.2, n)
+        fixed = (3., 2.65, 3.25, 3.65, 4.2)
+        layout[:len(fixed), 0] = fixed[:n]
+    elif course == "turn":
         layout[:, :3] = rng.uniform([2.4, -.65, -.14], [3.8, .65, .14], (n, 3))
     elif course == "pillar":
         layout[:, 0] = 4.2
@@ -66,10 +76,22 @@ def course_layout(course, n, seed):
         layout[:, 0] = 6.
         layout[:, 2] = rng.uniform(-.05, .05, n)
         layout[:, 3] = rng.uniform(2.48, 2.72, n)
+    elif course == "table":
+        from .x2_table import BOTTOM_RANGE, LENGTH_RANGE, WIDTH_RANGE
+        # Front edge, underside, along-track length and clear gap between legs.
+        layout = np.zeros((n, 7), dtype=np.float32)
+        layout[:, 0] = 4.65
+        layout[:, 3:] = rng.uniform(*zip((1.45, 1.60), BOTTOM_RANGE, LENGTH_RANGE, WIDTH_RANGE), (n, 4))
     elif course == "beam":
         layout[:, 0] = 3.65
         layout[:, 3] = rng.uniform(1.64, 1.80, n)
         layout[:, 4] = rng.uniform(1.15, 1.18, n)
+        if offset_beam:
+            i = np.arange(n)
+            layout[:, 0] = np.array([3.40, 3.55, 3.75])[(i//2) % 3]
+            side = np.where(i % 2, -1., 1.)
+            layout[:, 1] = .20 * side
+            layout[:, 2] = .035 * side
     elif course != "straight":
         raise ValueError(f"Unknown course {course}")
     return layout
