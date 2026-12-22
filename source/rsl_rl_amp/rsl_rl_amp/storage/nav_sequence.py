@@ -18,6 +18,11 @@ class Sequence:
                         {t-start: img[ids] for t, img in self.frames.items() if start <= t < end},
                         self.done[start:end, ids])
 
+    def trace(self, actions, env, length):
+        return dict(states=self.state[:length, env].cpu().clone(), stamps=self.stamp[:length, env].cpu().clone(),
+                    images={t: frame[env].cpu().clone() for t, frame in self.frames.items() if t < length},
+                    actions=actions[:length, env].cpu().clone())
+
     def replay(self, model, memory):
         means, values = [], []
         for t in range(len(self.state)):

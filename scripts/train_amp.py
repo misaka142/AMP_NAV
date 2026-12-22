@@ -33,7 +33,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--nav_early_return", action="store_true",
                         help="Eval only: package the earlier post-exit steering profile as course.pt")
     parser.add_argument("--teacher_ckpt", help="Pinned X2 Posture-v2 2500 checkpoint")
-    parser.add_argument("--nav_video", action="store_true", help="Record environment zero at 10 Hz")
+    parser.add_argument("--nav_video", action="store_true", help="Record one environment at 10 Hz")
+    parser.add_argument("--nav_video_env", type=int, default=0, help="Environment index for video and trace")
     parser.add_argument("--brake_at", type=float, default=.62, help="Teacher braking distance in meters")
     parser.add_argument("--max_iterations", type=int, default=None, help="Override max PPO+AMP training iterations.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
@@ -121,7 +122,7 @@ def main() -> None:
         env_cfg.robot_cfg.init_state.joint_pos["head_pitch_joint"] = env_cfg.head_pitch
         if args_cli.nav_video:
             env_cfg.viewer.origin_type = "env"
-            env_cfg.viewer.env_index = 0
+            env_cfg.viewer.env_index = args_cli.nav_video_env
             env_cfg.viewer.eye = (2., -4.8, 3.4)
             env_cfg.viewer.lookat = (2., 0., .65)
             if env_cfg.course == "door":

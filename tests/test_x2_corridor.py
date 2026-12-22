@@ -105,3 +105,13 @@ def test_report_remembers_post_direction_and_transient_milestones():
     row = milestones([0, 1, 2, 3, 5, 5, 6], [2, 0, 3, 0, -1, -1, 0])
     assert row["out_door_tick"] == 4 and row["past_post_tick"] == 6
     assert row["bypass"] == -1
+
+
+def test_failure_replay_saves_only_selected_stream_before_reset():
+    from rsl_rl_amp.storage.nav_sequence import Sequence
+    obs = torch.arange(8).view(4, 2)
+    seq = Sequence(obs[..., None], obs, {0: obs[0], 3: obs[3]}, obs.bool())
+    trace = seq.trace(obs[..., None], 1, 3)
+    assert trace["stamps"].tolist() == [1, 3, 5]
+    assert list(trace["images"]) == [0] and trace["images"][0].item() == 1
+    assert trace["actions"].flatten().tolist() == [1, 3, 5]

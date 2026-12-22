@@ -31,6 +31,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
     name = "teacher" if teaching else "student"
     obs, _ = env.reset()
     n = env.num_envs
+    track = env.cfg.viewer.env_index if video else 0
     memory = None if teaching else model.initial(n)
     recorder = Recorder(env.cfg.depth_delay)
     labels, metrics, commands = [], [], []
@@ -53,7 +54,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
             action, _, memory = model(obs["policy"], image, obs["stamp"], memory)
             decisions.append(memory.landmark[:, 0].clone())
         action = applied_action(action, env.active_action_scale)
-        if video and t % VISION_PERIOD == 0 and alive[0]:
+        if video and t % VISION_PERIOD == 0 and alive[track]:
             frames.append(env.render().copy())
         labels.append(action)
         obs, _, term, timeout, info = env.step(action)
@@ -118,7 +119,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
                                 stage=int(path[-1, 4]), min_head_gap_m=gap if math.isfinite(gap) else "",
                                 final_x=float(path[-1, 0]), final_y=float(path[-1, 1]),
                                 **milestones(path[:, 4].int().tolist(), sides[:length, i].tolist()))
-                if i == 0:
+                if i == track:
                     write_csv(output / f"{name}_corridor.csv", [
                         dict(tick=j, x=float(p[0]), y=float(p[1]), height=float(p[2]), yaw=float(p[3]),
                              stage=int(p[4]), landmark=int(sides[j, i]), distance=float(episode[j, 3]),
@@ -134,7 +135,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
                                 entry_tick=int(entry[0, 0]) if len(entry) else "",
                                 exit_tick=int(exit_[0, 0]) if len(exit_) else "",
                                 final_yaw_rad=float(profile[-1, 0]), final_y=float(profile[-1, 1]))
-                if i == 0:
+                if i == track:
                     write_csv(output / f"{name}_door.csv", [
                         dict(tick=j, yaw=float(p[0]), y=float(p[1]), rear_margin=float(p[2]),
                              entered=bool(p[3]), cleared=bool(p[4]), landmark=int(sides[j, i]),
@@ -149,7 +150,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
                                 min_head_gap_m=float(episode[:, 10].min()) if overlap.any() else "",
                                 max_shoulder_origin_m=float(profile[overlap, 2].max()) if overlap.any() else "",
                                 max_torso_origin_m=float(profile[overlap, 3].max()) if overlap.any() else "")
-                if i == 0:
+                if i == track:
                     write_csv(output / f"{name}_beam.csv", [
                         dict(tick=j, pelvis=float(p[0]), head_top=float(p[1]), shoulder_origin=float(p[2]),
                              torso_origin=float(p[3]), entered=bool(p[4]), cleared=bool(p[5]),
@@ -162,12 +163,9 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
     write_csv(output / f"{name}_episodes.csv", rows)
     if not teaching:
         # Preserve one unpadded closed-loop stream for independent ONNX parity checks.
-        length = rows[0]["steps"]
-        torch.save(dict(states=seq.state[:length, 0].cpu().clone(), stamps=seq.stamp[:length, 0].cpu().clone(),
-                        images={t: frame[0].cpu().clone() for t, frame in seq.frames.items() if t < length},
-                        actions=actions[:length, 0].cpu().clone()), output / "student_trace.pt")
+        torch.save(seq.trace(actions, track, rows[track]["steps"]), output / "student_trace.pt")
     print(f"[{name}] successes={sum(r['status']=='success' for r in rows)}/{n} "
-          f"accepted={sum(r['accepted'] for r in rows)} example={rows[0]}", flush=True)
+          f"accepted={sum(r['accepted'] for r in rows)} example={rows[track]}", flush=True)
     if video and frames:
         import imageio_ffmpeg
         h, w = frames[0].shape[:2]
@@ -242,6 +240,8 @@ def run_navigation(env, cfg, args, directory):
             model = target.transfer(model, teacher)
             meta.update(source_iteration=saved["iteration"], source_stage=saved["meta"]["stage"])
     meta.update(model_type=type(model).__name__, state_dim=env.cfg.observation_space)
+    if args.nav_video:
+        meta["video_env"] = env.cfg.viewer.env_index
     if isinstance(model, CourseStudent):
         meta.update(return_window=model.return_window.tolist())
     if args.nav_early_return:
