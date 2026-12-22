@@ -6,6 +6,8 @@ from .x2_door import door_progress
 from .x2_nav import POST_SIZE
 
 CORRIDOR_SECONDS = 48.
+MIXED_SECONDS = 68.
+MIXED_WIDTH = .56
 STAGES = ("under_beam", "stood_up", "in_door", "out_door", "facing_forward", "past_post")
 
 
@@ -39,3 +41,41 @@ def milestones(stages, landmarks):
              for i, name in enumerate(STAGES, 1)}
     ticks["bypass"] = next((int(k) for k in landmarks if abs(k) == 1), 0)
     return ticks
+
+
+def route_name(row):
+    return "".join(k for _, k in sorted((row[i], k) for i,k in ((3,"P"),(5,"B"),(7,"D"),(9,"P"))
+                                        if row[i] > 0))
+
+
+class MixedMeter:
+    """Two ordered checkpoints per object. Only physical positions advance the counter."""
+    def __init__(self, layout, thickness):
+        self.layout = layout
+        self.thickness = thickness
+        positions = layout[:, [3,5,7,9]]
+        self.order = positions.masked_fill(positions == 0, float("inf")).argsort(1)
+        self.count = (positions > 0).sum(1)
+        self.stage = torch.zeros_like(self.count)
+        self.early = torch.zeros_like(self.stage, dtype=torch.bool)
+
+    def reset(self, ids):
+        self.stage[ids] = 0
+        self.early[ids] = False
+
+    def step(self, base, head, rear, yaw):
+        x, y, height = base.unbind(1)
+        post, _, beam, bottom, door, cy, repeat, _ = self.layout[:, 3:].unbind(1)
+        index = self.stage // 2
+        which = self.order.gather(1, index.clamp_max(3)[:, None]).squeeze(1)
+        inside = self.stage % 2 == 1
+        under, up, self.gap = beam_progress(inside, head, beam, bottom, rear, height)
+        entered, out, forward = door_progress(inside, x-door, y-cy, rear-door, yaw, self.thickness,
+                                               width=MIXED_WIDTH)
+        self.early |= (which == 2) & inside & ~out & (yaw.sin().abs() <= .94)
+        pole = torch.where(which == 3, repeat, post)
+        start = torch.where(which == 1, under, torch.where(which == 2, entered, x >= pole))
+        finish = torch.where(which == 1, up & (height >= .58),
+                             torch.where(which == 2, forward, rear > pole + POST_SIZE[0]/2 + .20))
+        self.stage += ((index < self.count) & torch.where(inside, finish, start)).long()
+        return (self.stage == 2*self.count) & ~self.early

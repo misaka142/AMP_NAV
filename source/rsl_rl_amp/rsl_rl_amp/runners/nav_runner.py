@@ -9,11 +9,12 @@ import torch
 
 from che_lab.core.nav_teacher import TEACHER_SHA, load_teacher
 from che_lab.core.x2_door import DOOR_WIDTH
-from che_lab.core.x2_corridor import milestones
+from che_lab.core.x2_corridor import MIXED_WIDTH, milestones, route_name
+from che_lab.core.x2_transfer import PROFILES
 from che_lab.core.x2_amp import X2MotionDataset
 from che_lab.core.x2_nav import CAMERA, DT, TASK, VISION_PERIOD, applied_action
 from rsl_rl_amp.algorithms.nav_learning import NavPPO, imitate
-from rsl_rl_amp.modules.nav_gtrxl import BeamStudent, CorridorStudent, CourseStudent, DoorStudent, navigation_model
+from rsl_rl_amp.modules.nav_gtrxl import BeamStudent, CorridorStudent, CourseStudent, DoorStudent, RobustStudent, navigation_model
 from rsl_rl_amp.storage.nav_sequence import Recorder
 
 
@@ -109,7 +110,7 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
             kind = int(sides[length-1, i]) if sides is not None else 0
             rows[-1].update(goal_x=gx, goal_y=gy, start_yaw=yaw)
             if corridor_data is not None:
-                beam, bottom, door = layouts[i][5:]
+                beam, bottom, door = layouts[i][5:8]
                 path = corridor_data[:length, i]
                 if path[-1, 5] and status == "timeout":
                     rows[-1]["status"] = "early_turn"
@@ -117,8 +118,13 @@ def episodes(env, output, *, teacher=None, model=None, video=False):
                 rows[-1].update(beam_x=beam, beam_bottom=bottom, door_x=door, width=DOOR_WIDTH,
                                 thickness=env.cfg.door_thickness, post_x=px, post_y=py,
                                 stage=int(path[-1, 4]), min_head_gap_m=gap if math.isfinite(gap) else "",
-                                final_x=float(path[-1, 0]), final_y=float(path[-1, 1]),
-                                **milestones(path[:, 4].int().tolist(), sides[:length, i].tolist()))
+                                  final_x=float(path[-1, 0]), final_y=float(path[-1, 1]))
+                if env.cfg.course == "mixed":
+                    cy, rx, ry = layouts[i][8:]
+                    rows[-1].update(route=route_name(layouts[i]), door_y=cy, repeat_x=rx, repeat_y=ry,
+                                    width=MIXED_WIDTH, landmark=kind)
+                else:
+                    rows[-1].update(milestones(path[:, 4].int().tolist(), sides[:length, i].tolist()))
                 if i == track:
                     write_csv(output / f"{name}_corridor.csv", [
                         dict(tick=j, x=float(p[0]), y=float(p[1]), height=float(p[2]), yaw=float(p[3]),
@@ -227,12 +233,16 @@ def run_navigation(env, cfg, args, directory):
         raise ValueError("Use --resume_ckpt with a distilled navigation checkpoint")
     beam = env.cfg.course == "beam"
     door = env.cfg.course == "door"
-    corridor = env.cfg.course == "corridor"
-    target = CorridorStudent if corridor else DoorStudent if door else BeamStudent if beam else CourseStudent
+    mixed = env.cfg.course == "mixed"
+    corridor = env.cfg.course in ("corridor", "mixed")
+    target = RobustStudent if mixed else CorridorStudent if corridor else DoorStudent if door else BeamStudent if beam else CourseStudent
     upgrade = env.cfg.course != "straight" and not isinstance(model, target)
     if door or corridor:
-        meta.update(door_width=DOOR_WIDTH, door_thickness=env.cfg.door_thickness)
-    if corridor and upgrade and stage == "eval":
+        meta.update(door_width=MIXED_WIDTH if mixed else DOOR_WIDTH, door_thickness=env.cfg.door_thickness)
+    if env.perturb:
+        meta.update(sim2real=env.cfg.sim2real, noise=PROFILES[env.cfg.sim2real],
+                    calibration=env.perturb.params.cpu().tolist())
+    if env.cfg.course == "corridor" and upgrade and stage == "eval":
         model = CorridorStudent.transfer(model)
     if stage != "eval":
         teacher, snapshot = load_teacher(args.teacher_ckpt, env.device)

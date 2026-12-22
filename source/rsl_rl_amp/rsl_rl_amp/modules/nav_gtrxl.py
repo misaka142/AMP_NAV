@@ -245,20 +245,32 @@ class CourseStudent(WalkStopStudent):
             landmark = self.observe_landmark(obs, image, stamp, memory, front)
             memory = self.remember(state, image, stamp, memory)._replace(landmark=landmark)
         kind, offset = memory.landmark[:, :2].unbind(1)
+        robust = hasattr(self, "post_lead")
+        if robust:
+            yaw = torch.atan2(sn, cs) - memory.landmark[:, 2]
+            sn, cs = yaw.sin(), yaw.cos()
+            front = cs * dx - sn * dy
         side = torch.where(kind.abs() == 1., kind, 0.)
         # Keep lateral clearance until the pelvis passes the observed face. Then
         # blend back towards the actual goal over 0.6 m of odometry.
         end, width = self.return_window.unbind()
         bypass = side * ((front - offset + end) / width).clamp(0., 1.)
-        forward = front - (offset - .85).clamp_min(0.) * bypass.abs()
+        lead = self.post_lead if robust else .85
+        forward = front - (offset - lead).clamp_min(0.) * bypass.abs()
         cross = sn * dx + cs * dy + .90 * bypass + self.right_margin * bypass.clamp_max(0.)
+        if robust:
+            forward = forward.clamp_max(2.9)
         x, y = cs * forward + sn * cross, cs * cross - sn * forward
         lateral, turn = course_steering(x, y, sn)
+        if robust:
+            # Re-centre after a detour using cross-track displacement, not body-frame goal y.
+            center = ((front - .85)/.9).clamp(0., 1.) * (1. - bypass.abs())
+            lateral = torch.lerp(lateral, (.36 * cross).clamp(-.14, .14), center)
         heading = torch.stack((-.25 * turn, torch.zeros_like(turn)), 1)
         if hasattr(self, "duck_projection"):
             # Front is reconstructed from the goal and odometry, offset from depth.
             blend = beam_fraction(front - offset) * (kind == BEAM_ID).float()
-            heading = torch.lerp(heading, obs[:, 101:103], blend[:, None])
+            heading = torch.lerp(heading, torch.stack((sn, cs-1.), 1), blend[:, None])
             turn = turn * (1. - blend)
             lateral = torch.lerp(lateral, ((sn * dx + cs * dy) * .24).clamp(-.06, .06), blend)
         fast = torch.cat((obs[:, :94], heading, self.basis(state)), 1)
@@ -270,15 +282,24 @@ class CourseStudent(WalkStopStudent):
             hidden = hidden + F.linear(torch.stack((blend, crouch), 1), self.duck_projection)
         brake = ankle_brake(state)[:, None]
         if hasattr(self, "door_projection"):
-            yaw = torch.atan2(sn, cs) - memory.landmark[:, 2]
+            if not robust:
+                yaw = torch.atan2(sn, cs) - memory.landmark[:, 2]
             remaining = yaw.cos() * dx - yaw.sin() * dy - offset
             lateral = -(yaw.sin() * dx + yaw.cos() * dy)
+            if robust:
+                lateral = lateral - memory.landmark[:, 3]
             fraction, features = door_features(remaining, lateral, yaw)
             # Return to the normal walk and brake response only after facing forward.
             active = ((remaining + 2.05) / .40).clamp(0., 1.) * (kind == DOOR_ID).float()
             body = F.linear(obs[:, :94], self.actor[0].weight[:, :94], self.actor[0].bias)
             hidden = torch.lerp(hidden, body + F.linear(features, self.door_projection), active[:, None])
             brake = brake * (1. - active[:, None])
+        if robust:
+            stale = (state[:, 100] < 0.) | (state[:, 100] > .45)
+            # Reuse the learned standing response if the stream stops.
+            standing = torch.cat((obs[:, :94], torch.zeros_like(heading),
+                                  self.basis(torch.zeros_like(state))), 1)
+            hidden = torch.where(stale[:, None], self.actor[0](standing), hidden)
         action = self.actor[1:](hidden + .02 * self.adaptation(fused)) + brake * self.ankles
         if hasattr(self, "door_projection"):
             action = self.tuck(action, (fraction * active)[:, None])
@@ -400,7 +421,62 @@ class CorridorStudent(DoorStudent):
         return torch.where(fresh[:, None], candidate, memory.landmark)
 
 
+class RobustStudent(CorridorStudent):
+    """Estimate the jamb centre in the goal frame, including lateral displacement."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("post_lead", torch.tensor(.54))
+
+    @classmethod
+    def transfer(cls, base, teacher=None):
+        net = cls().to(base.log_std.device)
+        net.load_state_dict({**base.state_dict(), "post_lead": net.post_lead})
+        net.right_margin.fill_(.64)
+        return net
+
+    def initial(self, batch):
+        return super().initial(batch)._replace(landmark=self.log_std.new_zeros(batch, 4))
+
+    def observe_landmark(self, obs, image, stamp, memory, front):
+        old = memory.landmark
+        prior = super().observe_landmark(obs, image, stamp, memory._replace(landmark=old[:, :3]), front)
+        label, offset, axis = prior.unbind(1)
+        yaw = torch.atan2(obs[:, 101], 1. + obs[:, 102]) - axis
+        sn, cs = yaw.sin(), yaw.cos()
+        dx, dy = (obs[:, 94:95] * obs[:, 95:97]).unbind(1)
+        along, y = cs*dx - sn*dy, -(sn*dx + cs*dy)
+        z = image[:, 0, 6:14, 16:48] * CAMERA.far
+        valid = (z > 1.42) & (z < 2.62)
+        wall = valid.sum(1) >= 4
+        gap = ~wall & (self.columns.abs() < 12)
+        size = gap.sum(1)
+        center = (gap * self.columns).sum(1) / size.clamp_min(1)
+        depth = (z*valid).sum((1,2)) / valid.sum((1,2)).clamp_min(1)
+        face = 1.09*depth + .078
+        both = (wall[:, :4].sum(1) >= 3) & (wall[:, -4:].sum(1) >= 3)
+        # A beam seen obliquely may only occupy part of the top rows.
+        lower = image[:, 0, 16:21] * CAMERA.far
+        supports = ((lower > .8) & (lower < 2.95)).sum((1,2))
+        opening = both & (size >= 4) & (size <= 11) & (supports > 60)
+        shift = y + sn*face - cs*(center*depth/CAMERA.fx + .011)
+        free = (old[:,0] == 0) | (label != old[:,0])
+        visible, distance = beam_view(image, min_columns=18)
+        overhead = free & (stamp > memory.stamp) & (supports < 12)
+        label = torch.where(overhead, visible.float()*BEAM_ID, label)
+        offset = torch.where(overhead & visible, along-distance, offset)
+        update = (stamp > memory.stamp) & opening & (free | ((label == DOOR_ID) & (yaw.abs() < .26)))
+        refine = (old[:,0] == DOOR_ID) & ~free
+        target = torch.where(refine, torch.lerp(old[:,3], shift, .26), shift)
+        center_y = torch.where(update, target.clamp(-.14, .14), old[:,3])
+        new = update & ~refine
+        return torch.stack((torch.where(new, DOOR_ID, label),
+                            torch.where(new, along - cs*face - .24, offset), axis, center_y), 1)
+
+
 def navigation_model(saved=None):
+    if saved is not None and "post_lead" in saved["model"]:
+        return RobustStudent()
     if saved is not None and "release" in saved["model"]:
         return CorridorStudent()
     if saved is not None and "door_projection" in saved["model"]:

@@ -39,6 +39,29 @@ def course_layout(course, n, seed):
         layout[:, 3] = layout[:, 7] + rng.uniform(4.35, 4.85, n)
         layout[:, 4] = rng.uniform(.08, .15, n) * np.where(np.arange(n) % 2, -1., 1.)
         layout[:, 0] = layout[:, 3] + rng.uniform(2.4, 2.65, n)
+    elif course == "mixed":
+        # As corridor, followed by jamb centre y and optional second post x/y.
+        from itertools import permutations
+        layout = np.zeros((n, 11), dtype=np.float32)
+        orders = list(permutations("BDP"))
+        rng.shuffle(orders)
+        for i, row in enumerate(layout):
+            order = orders[i % 6]
+            x = rng.uniform(2.52, 2.78) if order[0] == "D" else rng.uniform(1.66, 1.82)
+            for j, obstacle in enumerate(order):
+                if j:
+                    x += rng.uniform(5.7, 6.2) if order[j-1] == "P" else rng.uniform(4.45, 4.95)
+                row[{"P":3, "B":5, "D":7}[obstacle]] = x
+            if (i // 6) % 2:
+                x += rng.uniform(4.55, 5.05)
+                row[9] = x
+            row[0] = x + rng.uniform(2.65, 3.05)
+            row[1:3] = rng.uniform([-.38, -.045], [.38, .045])
+            slope = row[1]/row[0]
+            row[4] = row[3]*slope + rng.choice([-1,1])*rng.uniform(.10,.18)
+            row[6] = rng.uniform(1.15,1.19)
+            row[8] = row[7]*slope + rng.uniform(-.11,.11)
+            row[10] = row[9]*slope + rng.choice([-1,1])*rng.uniform(.10,.18)
     elif course == "door":
         layout[:, 0] = 6.
         layout[:, 2] = rng.uniform(-.05, .05, n)

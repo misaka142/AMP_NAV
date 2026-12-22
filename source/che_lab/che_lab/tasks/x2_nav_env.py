@@ -6,7 +6,8 @@ from isaaclab.sensors import ContactSensor, ContactSensorCfg, TiledCamera, Tiled
 from isaaclab.utils import configclass
 
 from che_lab.core.obs_builder import build_obs_torch
-from che_lab.core.x2_corridor import CorridorMeter
+from che_lab.core.x2_corridor import CorridorMeter, MixedMeter, MIXED_WIDTH
+from che_lab.core.x2_transfer import TransferNoise
 from che_lab.core.x2_beam import BEAM_SIZE, HEAD_RADIUS, beam_commands, beam_progress
 from che_lab.core.x2_door import DOOR_WIDTH, DOOR_THICKNESS, WALL_SPAN, WALL_HEIGHT, door_progress
 from che_lab.core.perception import quat_wxyz_to_yaw_torch
@@ -33,6 +34,7 @@ class X2NavCfg(CHENavigationEnvCfg):
     brake_at: float = .62
     course: str = "straight"
     blind: bool = False
+    sim2real: str = "off"
     head_pitch: float = 0.
     door_thickness: float = DOOR_THICKNESS
     head_camera: TiledCameraCfg = TiledCameraCfg(
@@ -57,8 +59,9 @@ class X2NavEnv(CHENavigationDirectEnv):
     def _setup_task_sensors(self):
         self.camera = TiledCamera(self.cfg.head_camera)
         self.scene.sensors["head_depth"] = self.camera
-        beam = self.cfg.course in ("beam", "corridor")
-        door = self.cfg.course in ("door", "corridor")
+        mixed = self.cfg.course == "mixed"
+        beam = self.cfg.course in ("beam", "corridor", "mixed")
+        door = self.cfg.course in ("door", "corridor", "mixed")
         if beam or door:
             # The simplified URDF has a visual head, but no collision shape.
             guard = sim_utils.SphereCfg(radius=HEAD_RADIUS, visible=False,
@@ -68,12 +71,15 @@ class X2NavEnv(CHENavigationDirectEnv):
         panels = []
         if door:
             size = (self.cfg.door_thickness, WALL_SPAN, WALL_HEIGHT)
-            panels = [(name, size, (2.6, sign * (WALL_SPAN + DOOR_WIDTH) / 2, WALL_HEIGHT / 2))
+            width = MIXED_WIDTH if mixed else DOOR_WIDTH
+            panels = [(name, size, (2.6, sign * (WALL_SPAN + width) / 2, WALL_HEIGHT / 2))
                       for name, sign in (("LeftJamb", 1), ("RightJamb", -1))]
         if beam:
             panels.append(("Beam", BEAM_SIZE, (1.72, 0., 1.30)))
-        if self.cfg.course in ("pillar", "corridor"):
+        if self.cfg.course in ("pillar", "corridor", "mixed"):
             panels.append(("Pillar", POST_SIZE, (1.75, .1, .81)))
+        if mixed:
+            panels.append(("Repeat", POST_SIZE, (-5., 0., .81)))
         for name, size, xyz in panels:
             path = "/World/envs/env_.*/" + name
             body = RigidObject(RigidObjectCfg(
@@ -94,6 +100,8 @@ class X2NavEnv(CHENavigationDirectEnv):
         if abs(self.step_dt - DT) > 1e-6:
             raise ValueError("X2 navigation requires 50 Hz control")
         self.stream = DepthStream(self.num_envs, self.device, cfg.depth_delay, cfg.depth_dropout, cfg.depth_holes)
+        self.perturb = (TransferNoise(cfg.sim2real, self.num_envs, self.device, cfg.seed)
+                        if cfg.sim2real != "off" else None)
         self.stop = StopMeter(self.num_envs, self.device)
         self.approach = Approach(self.num_envs, self.device, cfg.brake_at)
         self.previous_pose = torch.zeros(self.num_envs, 3, device=self.device)
@@ -104,8 +112,9 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.under_beam = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         if cfg.course == "door":
             self.in_door = torch.zeros_like(self.under_beam)
-        if cfg.course == "corridor":
-            self.transit = CorridorMeter(self.layout, cfg.door_thickness)
+        if cfg.course in ("corridor", "mixed"):
+            meter = MixedMeter if cfg.course == "mixed" else CorridorMeter
+            self.transit = meter(self.layout, cfg.door_thickness)
             self.head_id = self.robot.body_names.index("head_pitch_link")
         if cfg.course == "beam":
             self.post_xy[:, 1] = self.scene.env_origins[:, 1]
@@ -120,12 +129,14 @@ class X2NavEnv(CHENavigationDirectEnv):
         super()._reset_idx(env_ids)
         self.squat_schedule.cancel(env_ids)
         self.stream.reset(env_ids)
+        if self.perturb:
+            self.perturb.reset(env_ids)
         self.stop.reset(env_ids)
         self.approach.reset(env_ids)
         self.commands_5d[env_ids] = self.approach.commands()[env_ids]
         self.previous_pose[env_ids, :2] = self.scene.env_origins[env_ids, :2]
         initial = self.layout[env_ids, 2]
-        if self.cfg.course in ("turn", "door"):
+        if self.cfg.course in ("turn", "door", "mixed"):
             root = self.robot.data.default_root_state[env_ids, :7].clone()
             root[:, :3] += self.scene.env_origins[env_ids]
             root[:, 3], root[:, 6] = (.5 * initial).cos(), (.5 * initial).sin()
@@ -133,7 +144,7 @@ class X2NavEnv(CHENavigationDirectEnv):
             self.command_state.reset(env_ids, initial, .635)
         if self.cfg.course == "door":
             self.in_door[env_ids] = False
-        corridor = self.cfg.course == "corridor"
+        corridor = self.cfg.course in ("corridor", "mixed")
         if corridor:
             self.transit.reset(env_ids)
         for body, _, name in self.barriers:
@@ -141,6 +152,9 @@ class X2NavEnv(CHENavigationDirectEnv):
             pose[:, :2] += self.scene.env_origins[env_ids, :2]
             if name == "Pillar":
                 pose[:, :2] = self.post_xy[env_ids]
+            elif name == "Repeat":
+                offset = self.layout[env_ids, 9:11]
+                pose[:, :2] = torch.where(offset[:, :1] > 0, self.scene.env_origins[env_ids,:2]+offset, pose[:, :2])
             elif name == "Beam":
                 self.under_beam[env_ids] = False
                 idx = 5 if corridor else 3
@@ -148,6 +162,8 @@ class X2NavEnv(CHENavigationDirectEnv):
                 pose[:, 2] = self.layout[env_ids, idx+1] + BEAM_SIZE[2] / 2.
             else:
                 pose[:, 0] = self.scene.env_origins[env_ids, 0] + self.layout[env_ids, 7 if corridor else 3]
+                if self.cfg.course == "mixed":
+                    pose[:, 1] += self.layout[env_ids, 8]
             body.write_root_pose_to_sim(pose, env_ids)
         self.start_yaw[env_ids] = initial
         self.previous_pose[env_ids, 2] = initial
@@ -156,6 +172,9 @@ class X2NavEnv(CHENavigationDirectEnv):
         self.goal_xy_w[env_ids] += self.layout[env_ids, :2]
         self.prev_goal_dist[env_ids] = self.layout[env_ids, :2].norm(dim=1)
         self._observed_tick = -1
+
+    def _pre_physics_step(self, actions):
+        super()._pre_physics_step(self.perturb.actuate(actions) if self.perturb else actions)
 
     def teacher_observation(self):
         d = self.robot.data
@@ -174,11 +193,15 @@ class X2NavEnv(CHENavigationDirectEnv):
         capture = None
         if tick % VISION_PERIOD == 0:
             capture = self.camera.data.output["distance_to_image_plane"].squeeze(-1)
+            if self.perturb:
+                capture = self.perturb.depth(capture)
             if self.cfg.blind:
                 capture = torch.zeros_like(capture)
         old_stamp = self.stream.stamp.clone()
         age = self.stream.update(tick, capture)
         pose = torch.cat((d.root_pos_w[:, :2], quat_wxyz_to_yaw_torch(d.root_quat_w)[:, None]), 1)
+        if self.perturb:
+            pose = self.perturb.pose(pose, self.scene.env_origins[:, :2])
         ids = self.active_joint_ids
         state = student_state(d.root_ang_vel_b, d.projected_gravity_b, d.root_pos_w[:, 2],
                               d.joint_pos[:, ids] - self.default_all_jpos[:, ids],
@@ -190,6 +213,8 @@ class X2NavEnv(CHENavigationDirectEnv):
         side = (vy.abs() > .12) & (vy.abs() > vx.abs())
         cmd[:, 4] = torch.where(d.root_pos_w[:, 2] <= .52, 1., 2. * side.float())
         state = with_course_heading(state, pose[:, 2] - self.start_yaw)
+        if self.perturb:
+            self.perturb.state(state)
         self._nav_obs = dict(policy=state, amp=self._get_amp_obs(cmd),
                              depth=self.stream.image, stamp=self.stream.stamp.clone())
         self._observed_tick = tick
@@ -228,14 +253,14 @@ class X2NavEnv(CHENavigationDirectEnv):
             # Diagnostic only: horizontal offsets of link origins from the box.
             delta = (d.body_pos_w[:, :, :2] - self.post_xy[:, None]).abs() - POST_SIZE[0] / 2.
             self.clearance = delta.clamp_min(0.).norm(dim=-1).amin(dim=1)
-        if self.cfg.course == "corridor":
+        if self.cfg.course in ("corridor", "mixed"):
             relative = d.body_pos_w - self.scene.env_origins[:, None, :]
             upright &= self.transit.step(d.root_pos_w - self.scene.env_origins, relative[:, self.head_id],
                                          relative[:, :, 0].amin(1), yaw)
             self.early = self.transit.early
             self.clearance = self.transit.gap
         failed = fallen | self.collision
-        if self.cfg.course in ("door", "corridor"):
+        if self.cfg.course in ("door", "corridor", "mixed"):
             failed |= self.early
         self.stopped, self.success = self.stop.update(distance, d.root_lin_vel_w[:, :2], rate, upright,
                                                        failed | timeout)
@@ -280,7 +305,7 @@ class X2NavEnv(CHENavigationDirectEnv):
                 shoulder=d.body_pos_w[:, self.shoulders, 2].amax(dim=1),
                 torso=d.body_pos_w[:, self.chest_id, 2].clone(),
                 entered=self.under_beam.clone(), cleared=self.cleared.clone())
-        if self.cfg.course == "corridor":
+        if self.cfg.course in ("corridor", "mixed"):
             reward -= 5. * self.early.float() + .4 * (.045 - self.clearance).clamp_min(0.)
             self.extras["nav"].update(stage=self.transit.stage.clone(), early=self.early.clone(),
                                       xyz=d.root_pos_w - self.scene.env_origins, yaw=self.last_yaw.clone())

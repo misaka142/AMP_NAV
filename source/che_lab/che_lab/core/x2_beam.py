@@ -21,11 +21,11 @@ def beam_fraction(remaining):
     return torch.minimum(enter, leave).clamp(0., 1.)
 
 
-def beam_view(image):
+def beam_view(image, min_columns=36):
     """Find a wide overhead band ending above the lower field, in the raised-head view."""
     z = image[:, 0, 4:20] * CAMERA.far
     near = (image[:, 1, 4:20] > .5) & (z > .75) & (z < 2.05)
-    wide = near.sum(2) >= 36
+    wide = near.sum(2) >= min_columns
     found = ((wide[:, :9] & wide[:, 1:10]).any(1) & ~wide[:, 12:].any(1))
     selected = near[:, :10] & wide[:, :10, None]
     # Convert axial depth to horizontal distance for the initial level torso.

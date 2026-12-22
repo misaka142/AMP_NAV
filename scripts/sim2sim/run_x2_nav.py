@@ -20,7 +20,9 @@ from che_lab.core.mjcf_builder import (
     NavigationScenario, ObstacleBox, build_arena_mjcf, get_mujoco_joint_bindings, reset_robot_in_mujoco,
 )
 from che_lab.core.nav_teacher import load_teacher
-from che_lab.core.x2_corridor import CORRIDOR_SECONDS, CorridorMeter, milestones
+from che_lab.core.x2_corridor import (CORRIDOR_SECONDS, MIXED_SECONDS, MIXED_WIDTH, CorridorMeter,
+                                      MixedMeter, milestones, route_name)
+from che_lab.core.x2_transfer import PROFILES, TransferNoise
 from che_lab.core.x2_door import (DOOR_WIDTH, DOOR_THICKNESS, DOOR_SECONDS, WALL_HEIGHT,
                                  WALL_SPAN, door_progress)
 from che_lab.core.x2_beam import (
@@ -90,7 +92,8 @@ def batch(x):
 
 @torch.no_grad()
 def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0., 0., 0., 0.),
-        noise=False, seed=0, blind=False, course="straight", door_thickness=DOOR_THICKNESS):
+        noise=False, seed=0, blind=False, course="straight", door_thickness=DOOR_THICKNESS,
+        sim2real="off", blackout=None):
     torch.set_num_threads(1)
     torch.manual_seed(seed)
     spec = get_embodiment_spec("x2", 29)
@@ -98,13 +101,16 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
     boxes = ()
     beam = course == "beam"
     door = course == "door"
-    corridor = course == "corridor"
+    mixed = course == "mixed"
+    corridor = course in ("corridor", "mixed")
+    width = MIXED_WIDTH if mixed else DOOR_WIDTH
+    cy = float(layout[8]) if mixed else 0.
     if corridor:
-        bx, bottom, door_x = map(float, layout[5:])
-        transit = CorridorMeter(batch(layout), door_thickness)
+        bx, bottom, door_x = map(float, layout[5:8])
+        transit = (MixedMeter if mixed else CorridorMeter)(batch(layout), door_thickness)
     if door or corridor:
         center = door_x if corridor else px
-        boxes = tuple(ObstacleBox(name, (center, sign * (WALL_SPAN + DOOR_WIDTH) / 2, WALL_HEIGHT / 2),
+        boxes = tuple(ObstacleBox(name, (center, cy + sign * (WALL_SPAN + width) / 2, WALL_HEIGHT / 2),
                                   (door_thickness / 2, WALL_SPAN / 2, WALL_HEIGHT / 2))
                       for name, sign in (("left", 1), ("right", -1)))
     if beam or corridor:
@@ -113,6 +119,8 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         boxes += (ObstacleBox("beam", (bx, 0., bottom + BEAM_SIZE[2] / 2.), tuple(s / 2 for s in BEAM_SIZE)),)
     if course == "pillar" or corridor:
         boxes += (ObstacleBox("post", (px, py, .81), tuple(s / 2 for s in POST_SIZE)),)
+    if mixed and layout[9]:
+        boxes += (ObstacleBox("repeat", (layout[9], layout[10], .81), tuple(s / 2 for s in POST_SIZE)),)
     scenario = NavigationScenario(course, (0., 0.), (gx, gy), boxes)
     model, data, scenario = build_arena_mjcf("x2", scenario, sim_dt=.002,
                                              head_guard_radius=HEAD_RADIUS if beam or door or corridor else None)
@@ -153,6 +161,15 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
     last = torch.zeros(1, 29)
     plan = Approach(1, "cpu", brake_at)
     stream = DepthStream(1, "cpu") if noise else DepthStream(1, "cpu", dropout=0., holes=0.)
+    perturb = TransferNoise(sim2real, 1, "cpu", seed) if sim2real != "off" else None
+    origin = torch.zeros(1, 2)
+    friction = strength = 1.
+    if perturb:
+        stream = DepthStream(1, "cpu", perturb.delay, perturb.dropout, perturb.holes)
+        u, v_motor = np.random.default_rng(seed+1103).uniform(-1.,1.,2)
+        friction = 1. + .12 * perturb.scale * u
+        strength = 1. + .025 * perturb.scale * v_motor
+        model.geom_friction[:, 0] *= friction
     meter = StopMeter(1, "cpu")
     goal = batch(scenario.goal_xy)
     output.mkdir(parents=True, exist_ok=True)
@@ -171,6 +188,9 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
     contact_link = ""
     contact_object = ""
     steps = round((CORRIDOR_SECONDS if corridor else DOOR_SECONDS if door else BEAM_SECONDS if beam else 16.) / DT)
+    if mixed:
+        steps = round(MIXED_SECONDS / DT)
+    delivered = []
     for t in range(steps):
         xy = data.qpos[:2]
         yaw = quat_wxyz_to_yaw_np(data.qpos[3:7])
@@ -181,12 +201,20 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
             images.append(capture.numpy()[0])
             poses.append(data.qpos.copy())
         stamp = stream.stamp.clone()
-        if blind and capture is not None:
+        if perturb:
+            pose = perturb.pose(pose, origin)
+            if capture is not None:
+                capture = perturb.depth(capture)
+        if capture is not None and (blind or (blackout is not None and t*DT >= blackout)):
             capture = torch.zeros_like(capture)
         age = stream.update(t, capture)
+        if t % VISION_PERIOD == stream.delay:
+            delivered.append(stream.image[0,0,4:44].numpy()*CAMERA.far)
         obs = student_state(batch(data.qvel[3:6]), batch(gravity), batch(data.qpos[2]),
                             batch(data.qpos[q] - spec.default_active_pos), batch(data.qvel[v]),
                             last, goal, pose, previous, age)
+        if perturb:
+            perturb.state(obs)
         if stream.stamp.item() > stamp.item():
             previous = pose
         start = perf_counter()
@@ -206,10 +234,12 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
             raw = teacher(batch(x).clamp(-500, 500))
         inference_ms.append((perf_counter() - start) * 1000)
         last = raw if onnx else applied_action(raw, batch(spec.active_action_scale))
+        if perturb:
+            last = perturb.actuate(last)
         target = spec.default_active_pos + spec.active_action_scale * last[0].numpy()
         for _ in range(10):
             torque = spec.stiffness_29 * (target - data.qpos[q]) - spec.damping_29 * data.qvel[v]
-            data.ctrl[motors] = np.clip(torque, -spec.effort_limit_29, spec.effort_limit_29)
+            data.ctrl[motors] = np.clip(strength * torque, -spec.effort_limit_29, spec.effort_limit_29)
             data.ctrl[hm] = np.clip(25 * (head_target - data.qpos[hq]) - 2 * data.qvel[hv], -2.6, 2.6)
             mujoco.mj_step(model, data)
             for ob in obstacles:
@@ -292,7 +322,7 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         writer.writeheader()
         writer.writerows(rows)
     np.savez_compressed(output / "depth.npz", depth_m=np.stack(images), qpos=np.stack(poses),
-                        period=VISION_PERIOD)
+                        period=VISION_PERIOD, delivered_m=np.stack(delivered) if delivered else [])
     summary = dict(status=status, controller=str(student or "Posture-v2/2500"), brake_at=brake_at,
                    goal_x=gx, goal_y=gy, start_yaw=start_yaw, post_x=px, post_y=py,
                    seed=seed, noise=noise, blind=blind, bypass=rows[-1]["bypass"],
@@ -301,6 +331,10 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
                    contact_time_override=contact_time, simulation_dt=model.opt.timestep,
                    duration_s=round(data.time, 5), min_error_m=min(r["distance"] for r in rows),
                    final_error_m=rows[-1]["distance"], held_s=rows[-1]["held"] * DT)
+    if perturb:
+        summary.update(sim2real=sim2real, delay_s=stream.delay*DT, dropout=stream.dropout, holes=stream.holes,
+                       calibration=perturb.params[0].tolist(), friction_scale=friction, motor_strength=strength,
+                       blackout_s=blackout)
     if beam:
         summary.update(beam_x=summary.pop("post_x"), beam_bottom=summary.pop("post_y"),
                        landmark=summary.pop("bypass"), pitch=pitch, contact_link=contact_link,
@@ -316,10 +350,12 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         summary.pop("post_y")
     if corridor:
         summary.pop("min_link_origin_gap_m")  # horizontal distance is zero under an overhead beam
-        summary.update(beam_x=bx, beam_bottom=bottom, door_x=door_x, width=DOOR_WIDTH, thickness=door_thickness,
+        summary.update(beam_x=bx, beam_bottom=bottom, door_x=door_x, width=width, thickness=door_thickness,
                        stage=rows[-1]["stage"], contact_object=contact_object, contact_link=contact_link,
                        min_head_gap_m=head_gap if np.isfinite(head_gap) else None,
-                       **milestones([r["stage"] for r in rows], [r["bypass"] for r in rows]))
+                       **({} if mixed else milestones([r["stage"] for r in rows], [r["bypass"] for r in rows])))
+        if mixed:
+            summary.update(route=route_name(layout), door_y=cy, repeat_x=float(layout[9]), repeat_y=float(layout[10]))
     (output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(summary, flush=True)
     return status
@@ -329,7 +365,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--student", type=Path, help="Nav student .pt or .onnx, otherwise run the pinned teacher")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--course", choices=("straight", "turn", "pillar", "beam", "door", "corridor"), default="straight")
+    parser.add_argument("--course", choices=("straight", "turn", "pillar", "beam", "door", "corridor", "mixed"), default="straight")
+    parser.add_argument("--sim2real", choices=("off", *PROFILES), default="off")
+    parser.add_argument("--blackout", type=float, help="Disable depth after this many seconds")
     parser.add_argument("--door_thickness", type=float, default=DOOR_THICKNESS)
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
@@ -347,7 +385,7 @@ if __name__ == "__main__":
         folder = args.output if args.trials == 1 else args.output / f"trial_{i:03d}"
         run(folder, args.student, args.brake_at, args.contact_time, layout=layout,
             noise=args.noise, blind=args.blind, seed=args.seed + i, course=args.course,
-            door_thickness=args.door_thickness)
+            door_thickness=args.door_thickness, sim2real=args.sim2real, blackout=args.blackout)
         results.append(dict(trial=i, **json.loads((folder / "summary.json").read_text(encoding="utf-8"))))
         with (args.output / "episodes.csv").open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=results[0])

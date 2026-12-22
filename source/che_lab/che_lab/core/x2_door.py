@@ -51,8 +51,8 @@ def door_features(remaining, lateral, yaw):
     return b, torch.stack((vx, vy, yaw_rate, (b >= .65).float(), delta.sin(), delta.cos() - 1.), 1)
 
 
-def door_progress(entered, dx, y, rear, yaw, thickness):
+def door_progress(entered, dx, y, rear, yaw, thickness, width=DOOR_WIDTH):
     """Score passage at the centre plane, then require every link origin beyond the wall."""
-    entered = entered | ((dx.abs() < .06) & (y.abs() < DOOR_WIDTH / 2) & (yaw.sin().abs() > .94))
+    entered = entered | ((dx.abs() < .06) & (y.abs() < width / 2) & (yaw.sin().abs() > .94))
     clear = entered & (rear > thickness / 2 + .20)
     return entered, clear, clear & (yaw.cos() > math.cos(math.radians(30)))
