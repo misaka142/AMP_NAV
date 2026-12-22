@@ -44,7 +44,7 @@ def door_features(remaining, lateral, yaw):
     b = side_fraction(remaining)
     error = yaw + b * (math.pi / 2 - .07)
     error = torch.atan2(error.sin(), error.cos())
-    vx = .34 * (b * (math.pi / 2)).cos() + b * (1.8 * lateral - .065).clamp(-.15, .15)
+    vx = .34 * (b * (math.pi / 2)).cos() + b * (2.8 * lateral - .075).clamp(-.15, .15)
     vy = .40 * (b * (math.pi / 2)).sin() - (1 - b) * (1.2 * lateral).clamp(-.18, .18)
     yaw_rate = (-1.4 * error).clamp(-.65, .65)
     delta = error.clamp(-.35, .35)

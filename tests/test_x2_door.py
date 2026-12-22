@@ -11,7 +11,7 @@ for pkg in ("che_lab", "beyondAMP", "rsl_rl_amp"):
     sys.path.insert(0, str(ROOT / "source" / pkg))
 
 from che_lab.core.x2_nav import course_layout, depth_channels
-from che_lab.core.x2_door import DOOR_ID, door_view, door_progress, side_fraction
+from che_lab.core.x2_door import DOOR_ID, door_features, door_view, door_progress, side_fraction
 from rsl_rl_amp.modules.nav_gtrxl import BeamStudent, DoorStudent, mlp, navigation_model
 
 
@@ -31,6 +31,14 @@ def test_door_needs_two_jambs_and_opening():
     layout = course_layout("door", 20, 42)
     np.testing.assert_array_equal(layout, course_layout("door", 20, 42))
     assert np.ptp(layout[:, 2]) > .05 and np.ptp(layout[:, 3]) > .15
+
+
+def test_sidestep_corrects_drift_before_the_jamb():
+    # At -90 degrees, positive body x moves back toward negative world y.
+    drift = torch.tensor([.03, -.03])
+    phase, features = door_features(torch.zeros(2), drift, torch.full((2,), -np.pi / 2))
+    assert phase.eq(1).all()
+    assert (features[:, 0] * drift > 0).all()
 
 
 def test_tuck_in_physical_joint_coordinates():
