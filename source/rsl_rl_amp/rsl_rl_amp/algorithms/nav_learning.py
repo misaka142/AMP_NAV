@@ -131,6 +131,36 @@ def gae(rewards, values, dones, bootstrap, gamma, lam):
     return result
 
 
+def truth_weight(completed, horizon):
+    """Number of rollouts already finished, including resumed estimator training."""
+    if completed < 0 or horizon < 0:
+        raise ValueError("Negative curriculum counter")
+    return max(0., 1. - completed / horizon) if horizon else 0.
+
+
+def policy_input(obs, weight):
+    # This branch is never used in evaluation, deployment or zero-weight rollouts.
+    if weight == 0.:
+        return obs["policy"]
+    if not 0. < weight <= 1.:
+        raise ValueError("Invalid truth weight")
+    mixed = obs["policy"].clone()
+    for section in (slice(6, 7), slice(94, 100), slice(101, 103)):
+        mixed[:, section] = torch.lerp(mixed[:, section], obs["oracle"][:, section], weight)
+    return mixed
+
+
+class AsymmetricValue(torch.nn.Module):
+    """Training-only residual on top of the pretrained value baseline."""
+    def __init__(self):
+        super().__init__()
+        self.residual = torch.nn.Sequential(torch.nn.Linear(10, 64), torch.nn.ELU(),
+                                            torch.nn.Linear(64, 1))
+
+    def forward(self, baseline, privileged):
+        return baseline + self.residual(privileged).squeeze(-1)
+
+
 class NavPPO:
     """Unroll once online, then replay from the same detached memory for every PPO epoch."""
 
@@ -149,6 +179,14 @@ class NavPPO:
         self.sigma = torch.as_tensor(norm.var + norm.epsilon, dtype=torch.float32, device=env.device).sqrt()
         self.clip = norm.clip_obs
         self.obs, _ = env.reset()
+        self.asymmetric = "privileged" in self.obs
+        self.value = None
+        self.truth_steps = getattr(env.cfg, "truth_steps", 0)
+        self.completed = 0
+        self.alpha = truth_weight(0, self.truth_steps)
+        if self.asymmetric:
+            self.value = AsymmetricValue().to(env.device)
+            self.opt.add_param_group(dict(params=self.value.parameters(), lr=1.e-4))
         self.memory = model.initial(env.num_envs)
         self.history = AMPHistory(self.obs["amp"], bank.history_offsets)
 
@@ -172,9 +210,14 @@ class NavPPO:
         e = self.env
         recorder = Recorder(e.cfg.depth_delay)
         actions, logp, rewards, values, pairs, valid, metrics = [], [], [], [], [], [], []
+        privileged = []
         for _ in range(self.cfg.num_steps_per_env):
-            image = recorder.record(self.obs, e.common_step_counter)
-            mu, value, self.memory = self.model(self.obs["policy"], image, self.obs["stamp"], self.memory)
+            policy = policy_input(self.obs, self.alpha)
+            image = recorder.record(dict(self.obs, policy=policy), e.common_step_counter)
+            mu, value, self.memory = self.model(policy, image, self.obs["stamp"], self.memory)
+            if self.asymmetric:
+                privileged.append(self.obs["privileged"].clone())
+                value = self.value(value, privileged[-1])
             dist = self.model.distribution(mu)
             action = dist.sample()
             actions.append(action)
@@ -201,7 +244,10 @@ class NavPPO:
                 stats.extend((m["impact"].float(), (m["impact"] & (m["push_count"] == 2)).float(),
                               (m["success"] & m["recovered"]).float()))
             metrics.append(torch.stack(stats, 1))
-        _, bootstrap, _ = self.model(self.obs["policy"], self.obs["depth"], self.obs["stamp"], self.memory)
+        _, bootstrap, _ = self.model(policy_input(self.obs, self.alpha), self.obs["depth"], self.obs["stamp"], self.memory)
+        if self.asymmetric:
+            bootstrap = self.value(bootstrap, self.obs["privileged"])
+            self.privileged = torch.stack(privileged)
         seq = recorder.sequence()
         cfg = self.cfg.algorithm
         values = torch.stack(values)
@@ -212,6 +258,14 @@ class NavPPO:
                 torch.cat(pairs)[torch.cat(valid)], torch.cat(metrics))
 
     def iteration(self):
+        self.alpha = truth_weight(self.completed, self.truth_steps)
+        if self.asymmetric and getattr(self.env, "perturb", None) is not None:
+            self.env.perturb.measurement_gain = 1. - .5*self.alpha
+        if self.truth_steps and self.completed == self.truth_steps:
+            # Drop the entire teacher-conditioned history, including the first-frame token.
+            self.obs, _ = self.env.reset()
+            self.memory = self.model.initial(self.env.num_envs)
+            self.history = AMPHistory(self.obs["amp"], self.bank.history_offsets)
         initial = self.memory.detach()
         seq, actions, old, adv, returns, pairs, metrics = self.collect()
         cfg = self.cfg.algorithm
@@ -221,18 +275,25 @@ class NavPPO:
             for ids in order.chunk(cfg.num_mini_batches):
                 batch = seq.slice(0, len(seq.state), ids)
                 mu, value, _ = batch.replay(self.model, initial.select(ids))
+                if self.asymmetric:
+                    value = self.value(value, self.privileged[:, ids])
                 dist = self.model.distribution(mu)
                 ratio = (dist.log_prob(actions[:, ids]).sum(-1) - old[:, ids]).exp()
                 clipped = ratio.clamp(1 - cfg.clip_param, 1 + cfg.clip_param)
                 policy = -torch.minimum(ratio * adv[:, ids], clipped * adv[:, ids]).mean()
                 critic = F.mse_loss(value, returns[:, ids])
                 loss = policy + cfg.value_loss_coef * critic - cfg.entropy_coef * dist.entropy().sum(-1).mean()
-                optimize(loss, self.opt, self.model.parameters(), cfg.max_grad_norm)
+                optimize(loss, self.opt, (p for group in self.opt.param_groups for p in group["params"]),
+                         cfg.max_grad_norm)
                 losses.append(loss.detach())
         impacts = {}
         if metrics.shape[1] == 9:
             impacts = dict(impulses=int(metrics[:, 6].sum()), second_hits=int(metrics[:, 7].sum()),
                            recovered_finishes=int(metrics[:, 8].sum()))
+        self.completed += 1
+        if self.asymmetric:
+            impacts.update(truth_weight=self.alpha, estimator_iteration=self.completed,
+                           measurement_gain=getattr(getattr(self.env, "perturb", None), "measurement_gain", 0.))
         return dict(loss=torch.stack(losses).mean().item(), discriminator=self.update_style(pairs), **impacts,
                     successes=int(metrics[:, 0].sum()), episodes=int(metrics[:, 1].sum()),
                     distance=metrics[:, 2].mean().item(), slip=metrics[:, 3].mean().item(),

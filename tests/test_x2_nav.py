@@ -321,3 +321,22 @@ def test_real_teacher_labels_and_student_ppo_update(tmp_path, learned):
         stats = ppo.iteration()
         assert stats["impulses"] == 4 and stats["second_hits"] == 2
         assert stats["recovered_finishes"] == 2 and np.isfinite(stats["loss"])
+
+        # The first zero-guidance rollout must have a fresh reference token.
+        def measured():
+            obs = navigation_obs()
+            obs["oracle"] = torch.full_like(obs["policy"], .5)
+            obs["privileged"] = torch.rand(2, 10)
+            return obs
+
+        env.obs = measured
+        env.step = step
+        env.cfg = SimpleNamespace(depth_delay=1, truth_steps=1)
+        cfg.num_steps_per_env = 10
+        ppo = NavPPO(env, model, bank, snapshot, cfg)
+        initial = ppo.value.residual[0].weight.detach().clone()
+        assert ppo.iteration()["truth_weight"] == 1.
+        assert not torch.equal(ppo.value.residual[0].weight, initial)
+        stats = ppo.iteration()
+        assert stats["truth_weight"] == 0. and stats["estimator_iteration"] == 2
+        assert env.common_step_counter == 10 and torch.isfinite(ppo.memory.cache).all()

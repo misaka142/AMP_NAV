@@ -315,9 +315,14 @@ def run_navigation(env, cfg, args, directory):
                 default_position=spec.default_active_pos.tolist(), control_dt=DT, depth_period=VISION_PERIOD,
                 depth_delay=env.cfg.depth_delay, brake_at=env.cfg.brake_at,
                 normalization="fixed: omega*0.25, qd*0.05, depth_m/6, goal_m")
+    if getattr(env.cfg, "estimated_state", False):
+        meta.update(estimated_state=True, estimator="x2_leg_imu_v1", truth_steps=env.cfg.truth_steps,
+                    asymmetric_critic=stage == "ppo")
     saved = None
     if args.resume_ckpt:
         saved = torch.load(args.resume_ckpt, map_location=env.device, weights_only=True)
+        if saved["meta"].get("estimated_state") and not meta.get("estimated_state"):
+            raise ValueError("Sensor checkpoints require --estimated_state")
         if saved["meta"]["task"] != TASK:
             raise ValueError("Expected a navigation student checkpoint")
         if saved["meta"].get("inference_only") and stage != "eval":
@@ -444,7 +449,14 @@ def run_navigation(env, cfg, args, directory):
 
     offset = 0
     if saved and saved["meta"]["stage"] == stage and not upgrade:
-        optimizer.load_state_dict(saved["optimizer"])
+        if stage == "ppo" and rl.asymmetric and "asymmetric_value" not in saved:
+            # Original PPO checkpoint has one parameter group. Keep the new
+            # residual group separate while importing Adam moments for the actor.
+            group = optimizer.param_groups.pop()
+            optimizer.load_state_dict(saved["optimizer"])
+            optimizer.add_param_group(group)
+        else:
+            optimizer.load_state_dict(saved["optimizer"])
         if distill:
             preview.load_state_dict(saved["preview"])
             # The new course may have a different rate from the straight initialization.
@@ -454,6 +466,12 @@ def run_navigation(env, cfg, args, directory):
         if stage == "ppo":
             rl.disc.load_state_dict(saved["disc"])
             rl.disc_opt.load_state_dict(saved["disc_optimizer"])
+            if rl.asymmetric and "asymmetric_value" in saved:
+                rl.value.load_state_dict(saved["asymmetric_value"])
+                rl.completed = saved["estimator_iteration"]
+                old_steps = saved["meta"]["truth_steps"]
+                if rl.truth_steps and rl.truth_steps != old_steps:
+                    raise ValueError("Do not restart or extend the truth curriculum on resume")
     candidates = []
     if distill:
         # Preserve a fully resumable baseline, including the optimizer. Evaluate
@@ -488,7 +506,13 @@ def run_navigation(env, cfg, args, directory):
                 state.update(preview=preview.state_dict())
             if stage == "ppo":
                 state.update(disc=rl.disc.state_dict(), disc_optimizer=rl.disc_opt.state_dict())
-            torch.save(state, out / f"{stage}_{iteration}.pt")
+                if rl.asymmetric:
+                    state.update(asymmetric_value=rl.value.state_dict(), estimator_iteration=rl.completed,
+                                 last_truth_weight=rl.alpha)
+            target_file = out / f"{stage}_{iteration}.pt"
+            pending = target_file.with_suffix(".pt.tmp")
+            torch.save(state, pending)
+            pending.replace(target_file)
             if distill:
                 folder = out / f"check_{iteration}"
                 folder.mkdir(exist_ok=True)
@@ -503,4 +527,6 @@ def run_navigation(env, cfg, args, directory):
         torch.save(selected, out / "selected.pt")
         (out / "selected.json").write_text(json.dumps(choice, indent=2), encoding="utf-8")
         print(f"[nav/selected] {choice}", flush=True)
+    if getattr(env, "perturb", None) is not None:
+        env.perturb.measurement_gain = 1.
     return episodes(env, out, model=model.eval(), video=args.nav_video)

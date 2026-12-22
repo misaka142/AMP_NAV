@@ -213,6 +213,7 @@ class TransferNoise:
         cfg = PROFILES[profile]
         self.delay, self.dropout, self.holes = cfg["delay"], cfg["dropout"], cfg["holes"]
         self.scale = cfg["scale"]
+        self.measurement_gain = 1.
         self.rng = torch.Generator(device=device).manual_seed(int(seed) + 701)
         offsets = np.stack([np.random.default_rng(seed+i).uniform(-1, 1, 6) for i in range(n)])
         self.params = torch.tensor(offsets, dtype=torch.float32, device=device) * self.scale
@@ -224,7 +225,7 @@ class TransferNoise:
         self.prev[ids] = 0.
 
     def sample(self, x):
-        return torch.randn(x.shape, generator=self.rng, device=x.device) * self.scale
+        return torch.randn(x.shape, generator=self.rng, device=x.device) * (self.scale * self.measurement_gain)
 
     def depth(self, raw):
         valid = (raw >= CAMERA.near) & (raw <= CAMERA.far)

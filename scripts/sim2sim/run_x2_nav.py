@@ -32,6 +32,8 @@ from che_lab.core.x2_door import (DOOR_WIDTH, DOOR_THICKNESS, DOOR_SECONDS, WALL
 from che_lab.core.x2_beam import (
     BEAM_SECONDS, BEAM_SIZE, HEAD_RADIUS, LOOK_UP, beam_commands, beam_progress,
 )
+from che_lab.core.x2_estimator import SensorState
+from che_lab.core.x2_nav import local_xy
 from che_lab.core.obs_builder import build_obs_posture_5d_np, projected_gravity_from_quat_np
 from che_lab.core.perception import quat_wxyz_to_yaw_np
 from che_lab.core.x2_nav import (
@@ -48,6 +50,7 @@ class OnnxStudent:
         import onnxruntime as ort
         meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
         self.pitch = meta.get("head_pitch", 0.)
+        self.estimated_state = meta.get("estimated_state", False)
         if meta["onnx_sha256"] != sha256(path.read_bytes()).hexdigest():
             raise ValueError("ONNX and metadata mismatch")
         if list(spec.active_joint_names) != meta["joints"]:
@@ -113,7 +116,9 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         noise=False, seed=0, blind=False, course="straight", door_thickness=DOOR_THICKNESS,
         sim2real="off", blackout=None, dynamics="off", friction_scale=None, push_velocity=None,
         end_to_end=False, mask_depth=False, save_trace=False, open_lane=False, sensors_only=False,
-        push_profile="default"):
+        push_profile="default", estimated_state=False):
+    if estimated_state and not end_to_end:
+        raise ValueError("Estimated observations require the end-to-end student")
     if push_profile != "default" and (course != "beam" or not end_to_end or push_velocity is not None):
         raise ValueError("Impact profiles require an end-to-end beam run without --push_velocity")
     if sensors_only and sim2real == "off":
@@ -192,8 +197,10 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
         onnx = OnnxStudent(Path(student), spec)
         pitch = onnx.pitch
         learned = onnx.end_to_end
+        estimated_state = estimated_state or onnx.estimated_state
     elif student:
         saved = torch.load(student, map_location="cpu", weights_only=True)
+        estimated_state = estimated_state or saved["meta"].get("estimated_state", False)
         pitch = saved["meta"].get("head_pitch", 0.)
         net = navigation_model(saved).eval()
         learned = isinstance(net, EndToEndStudent)
@@ -244,6 +251,9 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
     recovery = PushRecovery(expected=impact.count if impact else int(push is not None))
     meter = StopMeter(1, "cpu")
     goal = batch(scenario.goal_xy)
+    estimator = SensorState(1, "cpu") if estimated_state else None
+    goal_start = local_xy(goal, batch(start_yaw))
+    errors = []
     output.mkdir(parents=True, exist_ok=True)
     rows, images, poses = [], [], []
     status = "timeout"
@@ -288,15 +298,26 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
             stream.image.zero_()
         if t % VISION_PERIOD == stream.delay:
             delivered.append(stream.image[0,0,4:44].numpy()*CAMERA.far)
-        obs = student_state(batch(data.qvel[3:6]), batch(gravity), batch(data.qpos[2]),
-                            batch(data.qpos[q] - spec.default_active_pos), batch(data.qvel[v]),
-                            last, goal, pose, previous, age)
-        if perturb:
-            perturb.state(obs)
-        if stream.stamp.item() > stamp.item():
-            previous = pose
-        state = with_course_heading(obs, pose[:, 2] - start_yaw)
         start = perf_counter()
+        if estimator:
+            state = estimator.observe(batch(data.qvel[3:6]), batch(gravity), batch(data.qpos[q]),
+                                      batch(data.qvel[v]), last, goal_start, age, stream.stamp > stamp, perturb)
+            # Ground truth is used only for scoring, after the observation is complete.
+            xy_error = (estimator.pose[:, :2] - local_xy(batch(xy), batch(start_yaw))).norm().item()
+            errors.append((abs(state[0, 6].item() - data.qpos[2]), xy_error))
+            audit = dict(estimated_x=float(estimator.pose[0, 0]), estimated_y=float(estimator.pose[0, 1]),
+                         estimated_yaw=float(estimator.pose[0, 2]), estimated_height=float(state[0, 6]),
+                         measured_yaw_error=float(estimator.pose[0, 2]) - (yaw - start_yaw),
+                         odometry_error=xy_error)
+        else:
+            obs = student_state(batch(data.qvel[3:6]), batch(gravity), batch(data.qpos[2]),
+                                batch(data.qpos[q] - spec.default_active_pos), batch(data.qvel[v]),
+                                last, goal, pose, previous, age)
+            if perturb:
+                perturb.state(obs)
+            if stream.stamp.item() > stamp.item():
+                previous = pose
+            state = with_course_heading(obs, pose[:, 2] - start_yaw)
         if onnx:
             raw, bypass = onnx(state, stream)
         elif student:
@@ -319,9 +340,10 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
             actions.append(last[0].clone())
             if stream.stamp.item() > stamp.item():
                 frames[t] = stream.image[0].clone()
-        if perturb and not sensors_only:
-            last = perturb.actuate(last)
-        target = spec.default_active_pos + spec.active_action_scale * last[0].numpy()
+        command = perturb.actuate(last) if perturb and not sensors_only else last
+        if not estimator:
+            last = command
+        target = spec.default_active_pos + spec.active_action_scale * command[0].numpy()
         if push and push.step(batch(data.qpos[2])).item():
             recovery.start(np.linalg.norm(data.qpos[:2] - scenario.goal_xy), tick=t)
             data.qvel[:2] += push.velocity[0].numpy() if impact else push_velocity
@@ -405,6 +427,8 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
                          bypass=bypass, collision=collision,
                          tilt_x=gravity[0], tilt_y=gravity[1], pitch_rate=data.qvel[4], push=t in recovery.push_ticks,
                          ankle_pitch_l=target[4], ankle_pitch_r=target[10]))
+        if estimator:
+            rows[-1].update(audit)
         if table:
             head = data.body("head_pitch_link").xpos
             rows[-1].update(head_x=head[0], head_top=head[2] + HEAD_RADIUS, stage=int(transit.stage[0]),
@@ -440,6 +464,9 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
                    contact_time_override=contact_time, simulation_dt=model.opt.timestep,
                    duration_s=round(data.time, 5), min_error_m=min(r["distance"] for r in rows),
                    final_error_m=rows[-1]["distance"], held_s=rows[-1]["held"] * DT)
+    if estimator:
+        summary.update(estimated_state=True, height_mae_m=float(np.mean(errors, axis=0)[0]),
+                       odom_final_m=errors[-1][1], odom_max_m=float(np.max(errors, axis=0)[1]))
     if perturb:
         summary.update(sim2real=sim2real, sensors_only=sensors_only,
                        delay_s=stream.delay*DT, dropout=stream.dropout, holes=stream.holes,
@@ -496,6 +523,7 @@ def run(output, student=None, brake_at=.62, contact_time=None, *, layout=(3., 0.
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--end_to_end", action="store_true", help="Require the rule-free joint policy")
+    parser.add_argument("--estimated_state", action="store_true", help="Use only joint, IMU and depth measurements plus initial goal")
     parser.add_argument("--mask_depth", action="store_true", help="Zero visual channels but preserve frame timing")
     parser.add_argument("--open_lane", action="store_true", help="Beam control: remove only the beam, keep goal and guard")
     parser.add_argument("--offset_beam", action="store_true", help="Vary goal direction, distance and initial heading on the beam course")
@@ -554,7 +582,8 @@ if __name__ == "__main__":
             door_thickness=args.door_thickness, sim2real=args.sim2real, blackout=args.blackout,
             dynamics=args.dynamics, friction_scale=args.friction_scale, push_velocity=args.push_velocity,
             end_to_end=args.end_to_end, mask_depth=args.mask_depth, save_trace=args.save_trace,
-            open_lane=args.open_lane, sensors_only=args.sensors_only, push_profile=args.push_profile)
+            open_lane=args.open_lane, sensors_only=args.sensors_only, push_profile=args.push_profile,
+            estimated_state=args.estimated_state)
         results.append(dict(trial=i, **json.loads((folder / "summary.json").read_text(encoding="utf-8"))))
         with (args.output / "episodes.csv").open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=results[0])

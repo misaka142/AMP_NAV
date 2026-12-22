@@ -26,6 +26,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train CHE Humanoid Multi-Posture AMP / Perceptive Navigation Policy.")
     parser.add_argument("--task", type=str, default="CHE-G1-AMP-Vel-v0", help="Registered CHE Gym task ID.")
     parser.add_argument("--num_envs", type=int, help="Parallel environments (64 for head depth, otherwise 4096).")
+    parser.add_argument("--estimated_state", action="store_true", help="IMU and encoder leg odometry, asymmetric PPO")
+    parser.add_argument("--truth_steps", type=int, default=0, help="Training rollouts to anneal pose guidance to zero")
+    parser.add_argument("--nav_save_interval", type=int, help="PPO checkpoint interval in iterations")
     parser.add_argument("--nav_stage", choices=("bc", "distill", "ppo", "eval"), default="bc")
     parser.add_argument("--end_to_end", action="store_true", help="Require a learned depth-to-joint student")
     parser.add_argument("--offset_beam", action="store_true", help="Use offset targets in the X2 beam course")
@@ -75,6 +78,14 @@ def main() -> None:
         parser.error("Impact profiles require --end_to_end --nav_course beam and --nav_stage ppo or eval")
     if args_cli.offset_beam and (not args_cli.end_to_end or args_cli.nav_course != "beam"):
         parser.error("--offset_beam requires an end-to-end X2 beam run")
+    if args_cli.estimated_state and not (args_cli.end_to_end and args_cli.nav_stage in ("ppo", "eval")):
+        parser.error("Estimated observations require end-to-end PPO or eval")
+    if args_cli.truth_steps < 0 or (args_cli.truth_steps and not (
+            args_cli.estimated_state and args_cli.nav_stage == "ppo")):
+        parser.error("Truth annealing requires estimated-state PPO")
+    if args_cli.nav_save_interval is not None and (
+            not navigation or args_cli.nav_stage != "ppo" or args_cli.nav_save_interval < 1):
+        parser.error("Use a positive --nav_save_interval for navigation PPO")
     if navigation and not args_cli.enable_cameras:
         parser.error("X2 GTrXL requires --enable_cameras")
     if navigation and args_cli.nav_stage == "bc" and args_cli.nav_course != "straight":
@@ -124,6 +135,8 @@ def main() -> None:
         elif args_cli.nav_course == "beam":
             agent_cfg.policy.class_name = "GoalVisualStudent"
         env_cfg.end_to_end = True
+        env_cfg.estimated_state = args_cli.estimated_state
+        env_cfg.truth_steps = args_cli.truth_steps
         env_cfg.distill = args_cli.nav_stage == "distill"
         env_cfg.offset_beam = args_cli.offset_beam
         env_cfg.resample_mixed = args_cli.nav_stage == "ppo" and args_cli.nav_course == "mixed"
@@ -132,6 +145,8 @@ def main() -> None:
     if navigation and args_cli.nav_stage == "ppo":
         agent_cfg.algorithm.learning_rate = 1.e-5
         agent_cfg.policy.init_noise_std = .03
+        if args_cli.nav_save_interval:
+            agent_cfg.save_interval = args_cli.nav_save_interval
     if args_cli.max_iterations is not None:
         agent_cfg.max_iterations = args_cli.max_iterations
     agent_cfg.seed = args_cli.seed

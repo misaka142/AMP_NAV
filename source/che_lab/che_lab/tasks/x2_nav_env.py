@@ -6,6 +6,8 @@ from isaaclab.sensors import ContactSensor, ContactSensorCfg, TiledCamera, Tiled
 from isaaclab.utils import configclass
 
 from che_lab.core.obs_builder import build_obs_torch
+from che_lab.core.x2_estimator import SensorState
+from che_lab.core.x2_nav import local_xy
 from che_lab.core.x2_corridor import CorridorMeter, MixedMeter, MIXED_WIDTH
 from che_lab.core.x2_transfer import ImpactSchedule, PushSchedule, TransferNoise, balanced, sample_dynamics
 from che_lab.core.x2_table import TableMeter, table_panels
@@ -36,6 +38,8 @@ class X2NavCfg(CHENavigationEnvCfg):
     course: str = "straight"
     blind: bool = False
     end_to_end: bool = False
+    estimated_state: bool = False
+    truth_steps: int = 0
     distill: bool = False
     offset_beam: bool = False
     resample_mixed: bool = False
@@ -118,6 +122,8 @@ class X2NavEnv(CHENavigationDirectEnv):
                         if cfg.sim2real != "off" else None)
         self.stop = StopMeter(self.num_envs, self.device)
         self.approach = None if cfg.end_to_end else Approach(self.num_envs, self.device, cfg.brake_at)
+        self.estimator = SensorState(self.num_envs, self.device) if cfg.estimated_state else None
+        self.last_command = torch.zeros_like(self.actions)
         self.previous_pose = torch.zeros(self.num_envs, 3, device=self.device)
         self.last_yaw = torch.zeros(self.num_envs, device=self.device)
         self.start_yaw = torch.zeros_like(self.last_yaw)
@@ -181,6 +187,9 @@ class X2NavEnv(CHENavigationDirectEnv):
         super()._reset_idx(env_ids)
         self.squat_schedule.cancel(env_ids)
         self.stream.reset(env_ids)
+        self.last_command[env_ids] = 0.
+        if self.estimator:
+            self.estimator.reset(env_ids)
         if self.perturb:
             self.perturb.reset(env_ids)
         if self.push:
@@ -237,6 +246,7 @@ class X2NavEnv(CHENavigationDirectEnv):
         self._observed_tick = -1
 
     def _pre_physics_step(self, actions):
+        self.last_command.copy_(actions)
         super()._pre_physics_step(self.perturb.actuate(actions) if self.perturb else actions)
         if self.push:
             trigger = self.push.step(self.robot.data.root_pos_w[:, 2])
@@ -273,7 +283,7 @@ class X2NavEnv(CHENavigationDirectEnv):
         old_stamp = self.stream.stamp.clone()
         age = self.stream.update(tick, capture)
         pose = torch.cat((d.root_pos_w[:, :2], quat_wxyz_to_yaw_torch(d.root_quat_w)[:, None]), 1)
-        if self.perturb:
+        if self.perturb and not self.estimator:
             pose = self.perturb.pose(pose, self.scene.env_origins[:, :2])
         ids = self.active_joint_ids
         state = student_state(d.root_ang_vel_b, d.projected_gravity_b, d.root_pos_w[:, 2],
@@ -286,10 +296,22 @@ class X2NavEnv(CHENavigationDirectEnv):
         side = (vy.abs() > .12) & (vy.abs() > vx.abs())
         cmd[:, 4] = torch.where(d.root_pos_w[:, 2] <= .52, 1., 2. * side.float())
         state = with_course_heading(state, pose[:, 2] - self.start_yaw)
-        if self.perturb:
+        extra = {}
+        if self.estimator:
+            # Separate streams. The actor sees only measurements and the user goal
+            # in the starting frame. Absolute pose remains training-only.
+            extra["oracle"] = state
+            extra["privileged"] = torch.cat((
+                d.root_lin_vel_b, d.root_ang_vel_b, d.root_pos_w[:, 2:3],
+                state[:, 94:97]), 1)
+            goal_start = local_xy(self.layout[:, :2], self.layout[:, 2])
+            state = self.estimator.observe(
+                d.root_ang_vel_b, d.projected_gravity_b, d.joint_pos[:, ids], d.joint_vel[:, ids],
+                self.last_command, goal_start, age, self.stream.stamp > old_stamp, self.perturb)
+        elif self.perturb:
             self.perturb.state(state)
         self._nav_obs = dict(policy=state, amp=self._get_amp_obs(cmd),
-                             depth=self.stream.image, stamp=self.stream.stamp.clone())
+                             depth=self.stream.image, stamp=self.stream.stamp.clone(), **extra)
         self._observed_tick = tick
         return self._nav_obs
 
